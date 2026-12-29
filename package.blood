@@ -1,0 +1,19 @@
+/// tunes: a terminal music player. The program is Blood; ffmpeg, PulseAudio and SQLite are the
+/// installed C libraries, bound in native.blood.
+Package {
+    name: "tunes"
+    version: "0.1.0"
+    entry: "tunes.main"
+    toolchain: "0.0.26"
+    ffi: Ffi {
+        symbols: [
+            "av_*", "avcodec_*", "avformat_*", "swr_*", "sws_*", "pa_*", "sqlite3_*",
+            "memcpy", "strlen", "strdup", "free", "poll", "pipe2", "read", "write", "close", "open", "fcntl",
+            "posix_spawn*", "waitpid", "kill", "getpid", "sysconf", "getuid", "isatty", "tcgetattr", "tcsetattr", "ioctl",
+            "sigprocmask", "signalfd", "signal", "mkfifo", "flock", "inotify_*", "memfd_create", "mkdtemp", "rmdir", "unlink", "realpath", "fstat", "strerror", "__ctype_get_mb_cur_max",
+            "wcwidth", "towlower", "setlocale", "setpriority", "gettid", "madvise", "malloc_trim", "mallopt",
+            "execvp", "lseek", "eventfd",
+        ]
+        linux: Link { libs: ["avformat", "avcodec", "avutil", "swresample", "swscale", "pulse-simple", "pulse", "sqlite3"] }
+    }
+}

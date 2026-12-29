@@ -1,0 +1,372 @@
+/// The terminal: raw mode, its keys, and a screen of cells that writes out only what changed.
+/// Everything is drawn in lower case unless AT_CASE says to keep it as given.
+namespace tunes
+
+pub const COL_DEFAULT: u32 = 0
+pub fn col_idx(n: u32) -> u32 { 0x01000000 | n }
+pub fn col_rgb(r: u32, g: u32, b: u32) -> u32 { 0x02000000 | (r << 16) | (g << 8) | b }
+
+pub const AT_BOLD: u8 = 1
+pub const AT_DIM: u8 = 2
+pub const AT_REV: u8 = 4
+pub const AT_ITALIC: u8 = 8
+/// drawn as given: keys and paths, where lowercasing would change what they say
+pub const AT_CASE: u8 = 16
+
+pub const K_NONE: i32 = -1
+pub const K_UP: i32 = 0x110000
+pub const K_DOWN: i32 = 0x110001
+pub const K_LEFT: i32 = 0x110002
+pub const K_RIGHT: i32 = 0x110003
+pub const K_PGUP: i32 = 0x110004
+pub const K_PGDN: i32 = 0x110005
+pub const K_HOME: i32 = 0x110006
+pub const K_END: i32 = 0x110007
+pub const K_ENTER: i32 = 0x110008
+pub const K_TAB: i32 = 0x110009
+pub const K_BTAB: i32 = 0x11000a
+pub const K_BS: i32 = 0x11000b
+pub const K_ESC: i32 = 0x11000c
+pub const K_IGNORE: i32 = 0x11000d
+
+const TIOCGWINSZ: u64 = 0x5413
+const RESTORE: str = "\u{1b}[0m\u{1b}[2J\u{1b}[?7h\u{1b}[?25h\u{1b}[?1049l"
+
+/// Raw mode on, the alternate screen, and what the terminal says its background is. The runtime puts
+/// the terminal back should the program crash.
+pub fn term_init() -> Result<Option<[u8; 3]>, str> needs { Px, std.os.ExitCleanup } {
+    if Px.isatty(0) == 0 || Px.isatty(1) == 0 { return .Err("not a terminal") }
+    let t: [u32; 15] = [0; 15]
+    if Px.tcgetattr(0, mut t) < 0 { return .Err("cannot read the terminal's settings") }
+    let _ = std.os.ExitCleanup.register(1, RESTORE, 0, 0) ?? 0
+    t[0] = t[0] & 0xfffffa14 // IGNBRK BRKINT PARMRK ISTRIP INLCR IGNCR ICRNL IXON
+    t[1] = t[1] & 0xfffffffe // OPOST
+    t[2] = (t[2] & 0xfffffecf) | 0x30 // CSIZE PARENB, then CS8
+    t[3] = t[3] & 0xffff7fb4 // ECHO ECHONL ICANON ISIG IEXTEN
+    t[5] = t[5] & 0x0000ffff // VTIME and VMIN
+    if Px.tcsetattr(0, 2, t) < 0 {
+        let _ = std.os.ExitCleanup.clear()
+        return .Err("cannot set the terminal up")
+    }
+    write_all(1, "\u{1b}[?1049h\u{1b}[?25l\u{1b}[?7l\u{1b}[2J")
+    .Ok(query_bg())
+}
+
+pub fn term_restore() needs { std.os.ExitCleanup } { let _ = std.os.ExitCleanup.finish() }
+
+pub fn write_all(fd: i32, bytes: [u8]) needs { Px } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let r = write_fd(fd, bytes[at..])
+        // interrupted or full: wait for room, and give up once the terminal is gone
+        if r <= 0 {
+            let fds = [PollSlot { fd, events: 4, revents: 0 }]
+            if Px.poll(mut fds, 1, 1000) > 0 && (fds[0].revents & 4) == 0 { return }
+        } else {
+            at += r.to_u64()
+        }
+    }
+}
+
+fn ready(fd: i32, ms: i32) -> bool needs { Px } {
+    let fds = [PollSlot { fd, events: POLLIN, revents: 0 }]
+    Px.poll(mut fds, 1, ms) > 0
+}
+
+/// One colour part of an XParseColor answer, scaled to 8 bits, and how many digits it had.
+fn hex_part(b: [u8], from: u64) -> Option<(u32, u64)> {
+    let v: u32 = 0
+    let n: u64 = 0
+    while from + n < b.len() && n < 4 && std.text.is_ascii_hexdigit(b[from + n]) {
+        v = v * 16 + std.num.digit_value(b[from + n]).to_u32()
+        n += 1
+    }
+    match n {
+        0 => .None,
+        1 => .Some((v * 17, n)),
+        2 => .Some((v, n)),
+        3 => .Some((v >> 4, n)),
+        _ => .Some((v >> 8, n)),
+    }
+}
+
+fn parse_bg(b: [u8]) -> Option<[u8; 3]> {
+    let at = b.find(0, b.len(), b"rgb:") + 4
+    let rgb: [u8; 3] = [0; 3]
+    for i in 0u64..3 {
+        if at >= b.len() { return .None }
+        let (v, n) = hex_part(b, at)?
+        rgb[i] = v.to_u8()
+        at += n
+        if i < 2 {
+            if at >= b.len() || b[at] != '/' { return .None }
+            at += 1
+        }
+    }
+    .Some(rgb)
+}
+
+fn query_bg() -> Option<[u8; 3]> needs { Px } {
+    write_all(1, "\u{1b}]11;?\u{1b}\\")
+    let got: Vec<u8> = []
+    while got.len() < 127 && ready(0, 120) {
+        let .Some(b) = read_fd(0, 127 - got.len()) else { break }
+        if b.len() == 0 { break }
+        got.push_bytes(b)
+        if got.contains(7) || got.view_of().find(0, got.len(), b"\x1b\\") < got.len() { break }
+    }
+    parse_bg(got)
+}
+
+pub fn term_size() -> (i64, i64) needs { Px } {
+    let ws: [u16; 4] = [0; 4]
+    if Px.winsize(1, TIOCGWINSZ, mut ws) == 0 && ws[0] > 0 && ws[1] > 0 {
+        (ws[1].to_i64(), ws[0].to_i64())
+    } else {
+        (80, 24)
+    }
+}
+
+fn rd(ms: i32) -> Option<u8> needs { Px } {
+    if !ready(0, ms) { return .None }
+    let b = read_fd(0, 1)?
+    if b.len() == 1 { .Some(b[0]) } else { .None }
+}
+
+/// The next key: a byte, a K_*, or K_NONE when nothing is waiting.
+pub fn term_key() -> i32 needs { Px } {
+    let .Some(c) = rd(0) else { return K_NONE }
+    if c == '\r' || c == '\n' { return K_ENTER }
+    if c == '\t' { return K_TAB }
+    if c == 127 || c == 8 { return K_BS }
+    if c != 27 { return c.to_i32() }
+    let .Some(first) = rd(30) else { return K_ESC }
+    // alt-backspace: the word before, as ctrl-w
+    if first == 127 || first == 8 { return 23 }
+    if first == ']' || first == 'P' || first == '_' {
+        let before: u8 = 0
+        while rd(30) is .Some(x) {
+            if x == 7 || (before == 27 && x == '\\') { break }
+            before = x
+        }
+        return K_IGNORE
+    }
+    if first != '[' && first != 'O' { return K_ESC }
+    let digit: u8 = 0
+    for n in 1u64..7 {
+        let .Some(x) = rd(30) else { return K_ESC }
+        if n == 1 { digit = x }
+        if x >= 0x40 && x <= 0x7e { return csi_key(x, digit) }
+    }
+    K_IGNORE
+}
+
+/// A key tunes has no use for (Delete, Insert, F1-F12) is K_IGNORE, not Esc, which closes boxes.
+fn csi_key(last: u8, digit: u8) -> i32 {
+    match last {
+        'A' => K_UP,
+        'B' => K_DOWN,
+        'C' => K_RIGHT,
+        'D' => K_LEFT,
+        'H' => K_HOME,
+        'F' => K_END,
+        'Z' => K_BTAB,
+        '~' => match digit {
+            '1' | '7' => K_HOME,
+            '4' | '8' => K_END,
+            '5' => K_PGUP,
+            '6' => K_PGDN,
+            _ => K_IGNORE,
+        },
+        _ => K_IGNORE,
+    }
+}
+
+/// w is 2 for a wide character and 0 for the cell it covers.
+struct Cell { ch: str, fg: u32, bg: u32, attr: u8, w: u8 }
+
+pub struct Screen {
+    w: i64 = 0,
+    h: i64 = 0,
+    cur: Vec<Cell> = [],
+    /// what each cell showed last frame, as a hash of it
+    prev: Vec<u64> = [],
+    full: bool = true,
+}
+
+fn blank(fg: u32, bg: u32, attr: u8) -> Cell { Cell { ch: " ", fg, bg, attr, w: 1 } }
+
+pub fn Screen.resize(mut s: Screen, w: i64, h: i64) {
+    s.w = w
+    s.h = h
+    let n = (w * h).to_u64()
+    s.cur = [blank(0, 0, 0) for _ in 0..n]
+    s.prev = Vec.filled<u64>(n, 0)
+    s.full = true
+}
+/// Everything is written out again on the next flush.
+pub fn Screen.invalidate(mut s: Screen) { s.full = true }
+pub fn Screen.clear(mut s: Screen) {
+    for c in mut s.cur { c = blank(0, 0, 0) }
+}
+
+fn Screen.at(s: Screen, x: i64, y: i64) -> Option<u64> {
+    if x < 0 || y < 0 || x >= s.w || y >= s.h { .None } else { .Some((y * s.w + x).to_u64()) }
+}
+
+/// A cell that lost the other half of its wide character shows a space.
+fn Screen.halve(mut s: Screen, x: i64, y: i64, w: u8) {
+    if s.at(x, y) is .Some(i) {
+        if s.cur[i].w == w {
+            s.cur[i].ch = " "
+            s.cur[i].w = 1
+        }
+    }
+}
+
+fn Screen.set(mut s: Screen, x: i64, y: i64, ch: str, w: u8, fg: u32, bg: u32, attr: u8) {
+    let .Some(i) = s.at(x, y) else { return }
+    let was = s.cur[i].w
+    if was == 0 { s.halve(x - 1, y, 2) }
+    if was == 2 { s.halve(x + 1, y, 0) }
+    s.cur[i] = Cell { ch: ch.clone(), fg, bg, attr, w }
+    if w == 2 {
+        if s.at(x + 1, y) is .Some(n) {
+            if s.cur[n].w == 2 { s.halve(x + 2, y, 0) }
+            s.cur[n] = Cell { ch: "", fg, bg, attr, w: 0 }
+        }
+    }
+}
+
+fn width_of(c: u32) -> i64 needs { Px } {
+    if c >= 32 && c < 127 { 1 } else { Px.wcwidth(c).to_i64() }
+}
+
+/// Columns s takes, control characters none.
+pub fn text_width(s: str) -> i64 needs { Px } {
+    let total: i64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        total += std.num.max(width_of(d.c), 0)
+        at += d.len
+    }
+    total
+}
+
+/// Draws as much of text as fits in maxw columns; how many it took.
+pub fn Screen.put(mut s: Screen, x: i64, y: i64, maxw: i64, text: str, fg: u32, bg: u32, attr: u8) -> i64 needs { Px } {
+    let used: i64 = 0
+    let keep = (attr & AT_CASE) != 0
+    let look = attr & 15
+    if y < 0 || y >= s.h { return 0 }
+    let room = std.num.min(maxw, s.w - x)
+    let at: u64 = 0
+    while used < room && at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let w = width_of(d.c)
+        if w == 0 && used > 0 {
+            // a combining mark goes with the character before it
+            let on = s.at(x + used - 1, y)
+            if on is .Some(i) {
+                if s.cur[i].w == 0 { on = s.at(x + used - 2, y) }
+            }
+            if on is .Some(i) {
+                if s.cur[i].ch.len() + d.len < 12 { s.cur[i].ch.push(text[at..at + d.len]) }
+            }
+        } else if w > 0 {
+            if used + w > room { break }
+            let low: u32 = if keep { d.c } else if d.c < 128 { std.text.ascii_lower(d.c.to_u8()).to_u32() } else { Px.towlower(d.c) }
+            if low != d.c && width_of(low) == w {
+                s.set(x + used, y, std.text.from_scalar(low), w.to_u8(), fg, bg, look)
+            } else {
+                s.set(x + used, y, text[at..at + d.len].clone(), w.to_u8(), fg, bg, look)
+            }
+            used += w
+        }
+        at += d.len
+    }
+    used
+}
+
+/// As put, with an ellipsis when it doesn't fit.
+pub fn Screen.putf(mut s: Screen, x: i64, y: i64, maxw: i64, text: str, fg: u32, bg: u32, attr: u8) -> i64 needs { Px } {
+    if maxw <= 0 { return 0 }
+    if text_width(text) <= maxw { return s.put(x, y, maxw, text, fg, bg, attr) }
+    let used = s.put(x, y, maxw - 1, text, fg, bg, attr)
+    used + s.put(x + used, y, 1, "…", fg, bg, attr)
+}
+
+pub fn Screen.fill(mut s: Screen, x: i64, y: i64, w: i64, fg: u32, bg: u32, attr: u8) {
+    for i in 0..std.num.max(w, 0) { s.set(x + i, y, " ", 1, fg, bg, attr) }
+}
+pub fn Screen.sym(mut s: Screen, x: i64, y: i64, sym: str, fg: u32, bg: u32) { s.set(x, y, sym, 1, fg, bg, 0) }
+
+fn push_color(mut o: Vec<u8>, c: u32, back: bool) {
+    let v = c & 0xffffff
+    let base: u32 = if back { 40 } else { 30 }
+    match c >> 24 {
+        1 => if v < 8 { o.push_str(";${base + v}") } else if v < 16 { o.push_str(";${base + 52 + v}") } else {
+            o.push_str(";${base + 8};5;$v")
+        },
+        2 => o.push_str(";${base + 8};2;${v >> 16};${(v >> 8) & 255};${v & 255}"),
+        _ => {}
+    }
+}
+
+/// FNV-1a over all a cell shows. Cells differing in one byte never hash alike; otherwise 1 in 2^64.
+@overflow(wrap)
+fn Cell.hash(c: Cell) -> u64 {
+    let h: u64 = 14695981039346656037
+    for v in [c.fg, c.bg, (c.attr.to_u32() << 8) | c.w.to_u32()] {
+        let x = v
+        for _ in 0..4 {
+            h = (h ^ (x & 255).to_u64()) * 1099511628211
+            x = x >> 8
+        }
+    }
+    let b: [u8] = c.ch
+    for x in b { h = (h ^ x.to_u64()) * 1099511628211 }
+    h
+}
+
+/// Writes out the cells that aren't what they were.
+pub fn Screen.flush(mut s: Screen) needs { Px } {
+    let o = Vec.with_capacity<u8>(4096)
+    if s.full { o.push_str("\u{1b}[0m\u{1b}[2J") }
+    let next = [c.hash() for c in s.cur]
+    let look: Option<(u8, u32, u32)> = .None
+    let cx: i64 = -1
+    let cy: i64 = -1
+    for y in 0..s.h {
+        for x in 0..s.w {
+            let i = (y * s.w + x).to_u64()
+            let w = s.cur[i].w
+            if w == 0 { continue }
+            if !s.full && next[i] == s.prev[i] && (w == 1 || x + 1 >= s.w || next[i + 1] == s.prev[i + 1]) { continue }
+            if w == 2 && x + 1 >= s.w { continue }
+            if cx != x || cy != y { o.push_str("\u{1b}[${y + 1};${x + 1}H") }
+            let c = s.cur[i]
+            let same = if look is .Some(l) { l.0 == c.attr && l.1 == c.fg && l.2 == c.bg } else { false }
+            if !same {
+                o.push_str("\u{1b}[0")
+                if (c.attr & AT_BOLD) != 0 { o.push_str(";1") }
+                if (c.attr & AT_DIM) != 0 { o.push_str(";2") }
+                if (c.attr & AT_ITALIC) != 0 { o.push_str(";3") }
+                if (c.attr & AT_REV) != 0 { o.push_str(";7") }
+                push_color(mut o, c.fg, false)
+                push_color(mut o, c.bg, true)
+                o.push_str("m")
+                look = .Some((c.attr, c.fg, c.bg))
+            }
+            o.push_str(if c.ch.len() > 0 { c.ch } else { " " })
+            cx = x + w.to_i64()
+            cy = y
+            if cx >= s.w { cx = -1 }
+        }
+    }
+    o.push_str("\u{1b}[0m")
+    s.prev = move next
+    s.full = false
+    write_all(1, o)
+}

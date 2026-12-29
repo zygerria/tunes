@@ -1,0 +1,313 @@
+/// Loudness analysis: ReplayGain tags, or an EBU R128 measurement for files without them.
+namespace tunes
+
+pub struct Loudly {
+    stop: std.sync.Atomic<bool>,
+    done: std.sync.Atomic<bool>,
+    /// set while playing: measure slower so playback reads off the disk first
+    busy: std.sync.Atomic<bool>,
+    total: std.sync.Atomic<u64>,
+    processed: std.sync.Atomic<u64>,
+    measured: std.sync.Atomic<u64>,
+}
+
+/// Loudness written to the database and not yet taken by the interface.
+pub linear struct Loud {
+    fl: std.sync.Shared<Loudly>,
+    found: std.sync.Shared<std.sync.Mutex<Vec<Loudness>>>,
+    th: std.sys.Thread<()>,
+}
+
+/// The one connection the threads share, and where they are up to in the list.
+struct Asking { db: Db, next: Stmt, upd: Stmt, last: str, finished: bool }
+
+linear struct LoudJob { fl: std.sync.Shared<Loudly>, found: std.sync.Shared<std.sync.Mutex<Vec<Loudness>>>, db: str }
+linear struct Worker {
+    fl: std.sync.Shared<Loudly>,
+    found: std.sync.Shared<std.sync.Mutex<Vec<Loudness>>>,
+    ask: std.sync.Shared<std.sync.Mutex<Asking>>,
+    /// the loudness thread itself, which goes on while something plays
+    first: bool,
+}
+
+struct Biquad { b0: f64, b1: f64, b2: f64, a1: f64, a2: f64 }
+
+/// EBU R128 / ITU-R BS.1770-4 meter: K-weighting, 400 ms blocks every 100 ms, absolute and relative
+/// gates. Also keeps the sample peak.
+pub struct Meter {
+    pre: Biquad,
+    rlb: Biquad,
+    /// each channel's filter memory, both filters
+    z: [f64; 8] = [0.0; 8],
+    sub: [f64; 4] = [0.0; 4],
+    acc: f64 = 0.0,
+    blocks: Vec<f64> = [],
+    ch: u64,
+    step: u64,
+    len: u64 = 0,
+    nsub: u64 = 0,
+    peak: f32 = 0.0,
+}
+
+/// K-weighting filters for any rate, from their analog prototypes as libebur128 derives them.
+pub fn Meter.new(rate: i32, ch: i32) -> Meter {
+    let q = 0.7071752369554196
+    let k = std.f64.tan(std.f64.PI * 1681.974450955533 / rate.to_f64())
+    let vh = std.f64.pow(10.0, 3.999843853973347 / 20.0)
+    let vb = std.f64.pow(vh, 0.4996667741545416)
+    let a0 = 1.0 + k / q + k * k
+    let pre = Biquad {
+        b0: (vh + vb * k / q + k * k) / a0, b1: 2.0 * (k * k - vh) / a0, b2: (vh - vb * k / q + k * k) / a0,
+        a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0,
+    }
+    q = 0.5003270373238773
+    k = std.f64.tan(std.f64.PI * 38.13547087602444 / rate.to_f64())
+    a0 = 1.0 + k / q + k * k
+    let rlb = Biquad { b0: 1.0, b1: -2.0, b2: 1.0, a1: 2.0 * (k * k - 1.0) / a0, a2: (1.0 - k / q + k * k) / a0 }
+    Meter { pre, rlb, ch: ch.to_u64(), step: std.num.max(rate.to_u64() / 10, 1) }
+}
+
+@inline
+fn biquad(f: Biquad, mut z: [f64; 8], at: u64, x: f64) -> f64 {
+    let y = f.b0 * x + z[at]
+    z[at] = f.b1 * x - f.a1 * y + z[at + 1]
+    z[at + 1] = f.b2 * x - f.a2 * y
+    y
+}
+
+pub fn Meter.feed(mut m: Meter, s: [f32]) {
+    for i in 0..s.len() / m.ch {
+        let e = 0.0
+        for c in 0..m.ch {
+            let x = s[i * m.ch + c]
+            let w = biquad(m.pre, mut m.z, c * 4, x.to_f64())
+            let y = biquad(m.rlb, mut m.z, c * 4 + 2, w)
+            m.peak = std.f32.max(m.peak, std.f32.abs(x))
+            e += y * y
+        }
+        m.acc += if m.ch == 1 { 2.0 * e } else { e } // mono plays in both ears: count it as dual mono
+        m.len += 1
+        if m.len < m.step { continue }
+        m.sub[m.nsub % 4] = m.acc / m.step.to_f64()
+        m.nsub += 1
+        m.acc = 0.0
+        m.len = 0
+        if m.nsub >= 4 { m.blocks.push((m.sub[0] + m.sub[1] + m.sub[2] + m.sub[3]) / 4.0) }
+    }
+}
+
+/// Mean of the blocks over gate, .None when none is.
+fn gated(blocks: [f64], gate: f64) -> Option<f64> {
+    let sum: f64 = 0.0
+    let n: f64 = 0.0
+    for b in blocks {
+        if b > gate {
+            sum += b
+            n += 1.0
+        }
+    }
+    if n > 0.0 { .Some(sum / n) } else { .None }
+}
+
+/// Integrated loudness in LUFS; .None if nothing is above the absolute gate (silence, or < 400 ms).
+pub fn Meter.lufs(m: Meter) -> Option<f64> {
+    let gate = std.f64.pow(10.0, (-70.0 + 0.691) / 10.0)
+    // relative gate: 10 LU under the loudness of what passed the absolute one
+    let over = gated(m.blocks, gate)?
+    let mean = gated(m.blocks, std.f64.max(gate, over / 10.0))?
+    .Some(-0.691 + 10.0 * std.f64.log10(mean))
+}
+
+fn nap() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(300)) }
+fn Loudly.stopped(l: Loudly) -> bool { l.stop.load(RELAXED) }
+fn Loudly.playing(l: Loudly) -> bool { l.busy.load(RELAXED) }
+
+/// Decodes a the way the player does and meters it: LUFS and peak, .None when it was stopped or silent.
+fn measure(fl: Loudly, mut a: Audio) -> Option<(f64, f64)> needs { Px, Av, std.sys.Clock } {
+    let m = Meter.new(a.rate, a.ch)
+    let since = now_s()
+    while !fl.stopped() {
+        a.feed()
+        while true {
+            match a.next() {
+                .Frames => m.feed(a.out),
+                .More => break,
+                .Broken => return .None,
+                .End => return if m.lufs() is .Some(l) { .Some((l, m.peak.to_f64())) } else { .None },
+            }
+        }
+        // while something plays, work a quarter of the time, so the player's reads off the disk come first
+        let t = now_s()
+        if !fl.playing() {
+            since = t
+        } else if t - since >= 0.1 {
+            nap()
+            since = now_s()
+        }
+    }
+    .None
+}
+
+fn tag_num(a: Audio, key: str) -> Option<f64> needs { Px, Av } { leading_float(tag(a.fc, a.si, [key.clone()])?) }
+
+/// What path's loudness is, and the rg_src value for it: 1 tags, 2 measured, -1 couldn't measure, 0
+/// couldn't open or was stopped (try again next time).
+fn analyze(fl: Loudly, path: str) -> (Gains, i64) needs { Px, Av, std.sys.Clock } {
+    let a = Audio {}
+    defer a.close()
+    let failed = a.open(path) is .Some(_)
+    if a.fc == 0 { return (Gains {}, 0) }
+    if a.st == 0 { return (Gains {}, -1) }
+    let g = Gains {
+        tgain: tag_num(a, "REPLAYGAIN_TRACK_GAIN"), tpeak: tag_num(a, "REPLAYGAIN_TRACK_PEAK"),
+        again: tag_num(a, "REPLAYGAIN_ALBUM_GAIN"), apeak: tag_num(a, "REPLAYGAIN_ALBUM_PEAK"),
+    }
+    // Opus: Q7.8 dB relative to -23 LUFS; ReplayGain's reference is -18
+    if g.tgain is .None { if tag_num(a, "R128_TRACK_GAIN") is .Some(v) { g.tgain = .Some(v / 256.0 + 5.0) } }
+    if g.again is .None { if tag_num(a, "R128_ALBUM_GAIN") is .Some(v) { g.again = .Some(v / 256.0 + 5.0) } }
+    if g.tgain is .Some(_) { return (g, 1) }
+    if failed { return (g, -1) }
+    if measure(fl, mut a) is .Some(r) { return (Gains { tgain: .Some(-18.0 - r.0), tpeak: .Some(r.1) }, 2) }
+    (g, if fl.stopped() { 0 } else { -1 })
+}
+
+/// The next track nobody has looked at. path > last walks the list once, so a file that can't be opened
+/// now is left for next time.
+fn Asking.take(mut a: Asking) -> Option<(i64, str)> needs { Sql, Px } {
+    if a.finished { return .None }
+    a.next.bind_text(1, a.last)
+    defer a.next.reset()
+    if a.next.step() != ROW {
+        a.finished = true
+        return .None
+    }
+    a.last = a.next.text(1)
+    .Some((a.next.i64(0), a.last.clone()))
+}
+
+fn Asking.store(a: Asking, id: i64, path: str, g: Gains, src: i64) needs { Sql } {
+    a.upd.bind_i64(1, id)
+    a.upd.bind_f64(2, g.tgain)
+    a.upd.bind_f64(3, g.tpeak)
+    a.upd.bind_f64(4, g.again)
+    a.upd.bind_f64(5, g.apeak)
+    a.upd.bind_i64(6, src)
+    a.upd.bind_text(7, path)
+    let _ = a.upd.step()
+    a.upd.reset()
+}
+
+fn loud_work(w: Worker) needs { Px, Av, Sql, std.sys.Clock } {
+    let _ = Px.setpriority(0, Px.gettid().to_u32(), 10)
+    while true {
+        // while something plays, only the loudness thread itself starts on another file
+        while !w.first {
+            let hold = w.fl.with { l => l.playing() && !l.stopped() }
+            let over = std.sync.Shared.with_mutex(w.ask) { mut a => a.finished }
+            if !hold || over { break }
+            nap()
+        }
+        let stop = w.fl.with { l => l.stopped() }
+        if stop { break }
+        let .Some(t) = std.sync.Shared.with_mutex(w.ask) { mut a => a.take() } else { break }
+        let (id, path) = move t
+        let (g, src) = w.fl.with { l => analyze(l, path) }
+        if src != 0 { std.sync.Shared.with_mutex(w.ask) { mut a => a.store(id, path, g, src) } }
+        if src > 0 {
+            std.sync.Shared.with_mutex(w.found) { mut f => f.push(Loudness { id, path: path.clone(), rg: g }) }
+            let _ = w.fl.with { l => l.measured.fetch_add(1, RELAXED) }
+        }
+        let _ = w.fl.with { l => l.processed.fetch_add(1, RELAXED) }
+    }
+}
+
+fn Worker.free(move w: Worker) {
+    let Worker { fl, found, ask, first: _ } = move w
+    std.sync.Shared.release(move fl)
+    std.sync.Shared.release_mutex(move found)
+    std.sync.Shared.release_mutex(move ask)
+}
+
+fn loud_all(j: LoudJob) needs { Px, Av, Sql, std.sys.Clock, std.sys.Threads } {
+    let .Some(db) = Db.open(j.db) else { return }
+    defer db.close()
+    {
+        // finished before the work starts: left open, it would hold the WAL from being checkpointed
+        let cnt = db.prepare("SELECT count(*) FROM tracks WHERE rg_src IS NULL")
+        defer cnt.finish()
+        if cnt.step() == ROW {
+            let n = cnt.i64(0).to_u64()
+            j.fl.with { l => l.total.store(n, RELAXED) }
+        }
+    }
+    let next = db.prepare("SELECT id, path FROM tracks WHERE rg_src IS NULL AND path > ? ORDER BY path LIMIT 1")
+    defer next.finish()
+    let upd = db.prepare("UPDATE tracks SET rg_track=?2, rg_tpeak=?3, rg_album=?4, rg_apeak=?5, rg_src=?6 WHERE id=?1 AND path=?7")
+    defer upd.finish()
+    if !next.ok() || !upd.ok() { return }
+    let ask = std.sync.Shared.new_mutex(Asking { db, next, upd, last: "", finished: false })
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    for _ in 1..workers() {
+        let w = Worker { fl: j.fl.share(), found: j.found.share(), ask: ask.share(), first: false }
+        match move std.sys.Thread.spawn(move w, { move w =>
+            loud_work(w)
+            Worker.free(move w)
+        }) {
+            .Ok(t) => threads.push_linear(move t),
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                Worker.free(move arg)
+            }
+        }
+    }
+    let mine = Worker { fl: j.fl.share(), found: j.found.share(), ask: move ask, first: true }
+    loud_work(mine)
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    Worker.free(move mine)
+}
+
+fn LoudJob.free(move j: LoudJob) {
+    let LoudJob { fl, found, db: _ } = move j
+    std.sync.Shared.release(move fl)
+    std.sync.Shared.release_mutex(move found)
+}
+
+pub fn Loud.start(db: str) -> Option<Loud> needs { Px, Av, Sql, std.sys.Clock, std.sys.Threads } {
+    let fl = std.sync.Shared.new(Loudly {
+        stop: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), busy: std.sync.Atomic.new(false),
+        total: std.sync.Atomic.new(0u64), processed: std.sync.Atomic.new(0u64), measured: std.sync.Atomic.new(0u64),
+    })
+    let found = std.sync.Shared.new_mutex(Vec.new<Loudness>())
+    let job = LoudJob { fl: fl.share(), found: found.share(), db: db.clone() }
+    match move std.sys.Thread.spawn(move job, { move j =>
+        loud_all(j)
+        j.fl.with { l => l.done.store(true, .Release) }
+        LoudJob.free(move j)
+    }) {
+        .Ok(th) => .Some(Loud { fl: move fl, found: move found, th: move th }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            LoudJob.free(move arg)
+            std.sync.Shared.release(move fl)
+            std.sync.Shared.release_mutex(move found)
+            .None
+        }
+    }
+}
+
+pub fn Loud.done(l: Loud) -> bool { l.fl.with { x => x.done.load(.Acquire) } }
+pub fn Loud.set_busy(l: Loud, on: bool) { l.fl.with { x => x.busy.store(on, RELAXED) } }
+pub fn Loud.progress(l: Loud) -> (u64, u64) { l.fl.with { x => (x.processed.load(RELAXED), x.total.load(RELAXED)) } }
+/// What was found since the last call.
+pub fn Loud.take(l: Loud) -> Vec<Loudness> { std.sync.Shared.with_mutex(l.found) { mut f => std.mem.replace(mut f, []) } }
+
+/// Stops it if it is still going. How many tracks it found the loudness of.
+pub fn Loud.finish(move l: Loud) -> u64 {
+    let Loud { fl, found, th } = move l
+    fl.with { x => x.stop.store(true, RELAXED) }
+    std.sys.Thread.join(move th)
+    let n = fl.with { x => x.measured.load(RELAXED) }
+    std.sync.Shared.release(move fl)
+    std.sync.Shared.release_mutex(move found)
+    n
+}

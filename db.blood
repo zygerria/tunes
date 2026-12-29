@@ -1,0 +1,145 @@
+/// library.db: opening it, its schema, the settings and the folders.
+namespace tunes
+
+const SCHEMA: str = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS tracks(
+id INTEGER PRIMARY KEY, path TEXT UNIQUE NOT NULL, mtime INTEGER, size INTEGER,
+title TEXT, artist TEXT, album TEXT, albumartist TEXT,
+track INTEGER, disc INTEGER, year INTEGER, duration REAL, gen INTEGER,
+rg_track REAL, rg_album REAL, rg_tpeak REAL, rg_apeak REAL, rg_src INTEGER);
+CREATE TABLE IF NOT EXISTS folders(path TEXT PRIMARY KEY);
+INSERT OR IGNORE INTO folders(path) SELECT value FROM meta WHERE key='root';
+DELETE FROM meta WHERE key='root';
+"""
+
+pub const ROW: i32 = 100
+pub const DONE: i32 = 101
+const NULL_TYPE: i32 = 5
+
+/// One connection; `db` is 0 when it couldn't be opened, and sqlite then refuses every call on it.
+@derive(Copy)
+pub struct Db { db: u64 }
+/// A prepared statement, 0 when it couldn't be prepared.
+@derive(Copy)
+pub struct Stmt { st: u64 }
+
+pub fn Db.open(path: str) -> Option<Db> needs { Sql } {
+    let db: u64 = 0
+    if Sql.open(cs(path), mut db) != 0 {
+        let _ = Sql.close(db)
+        return .None
+    }
+    let _ = Sql.busy_timeout(db, 5000)
+    let d = Db { db }
+    // with WAL this stays consistent without a sync per commit; a crash can lose only the last few
+    let _ = d.exec("PRAGMA synchronous=NORMAL")
+    .Some(d)
+}
+pub fn Db.close(d: Db) needs { Sql } { let _ = Sql.close(d.db) }
+pub fn Db.exec(d: Db, sql: str) -> bool needs { Sql } { Sql.exec(d.db, cs(sql), 0, 0, 0) == 0 }
+pub fn Db.prepare(d: Db, sql: str) -> Stmt needs { Sql } {
+    let st: u64 = 0
+    let _ = Sql.prepare(d.db, cs(sql), -1, mut st, 0)
+    Stmt { st }
+}
+pub fn Db.changes(d: Db) -> i32 needs { Sql } { Sql.changes(d.db) }
+
+pub fn Stmt.ok(s: Stmt) -> bool { s.st != 0 }
+pub fn Stmt.step(s: Stmt) -> i32 needs { Sql } { Sql.step(s.st) }
+pub fn Stmt.reset(s: Stmt) needs { Sql } { let _ = Sql.reset(s.st) }
+pub fn Stmt.finish(s: Stmt) needs { Sql } { let _ = Sql.finalize(s.st) }
+/// The text is copied by sqlite (-1 is SQLITE_TRANSIENT); its NUL is there so that "" isn't NULL.
+pub fn Stmt.bind_text(s: Stmt, i: i32, t: str) needs { Sql } {
+    let b = cs(t)
+    let _ = Sql.bind_text(s.st, i, b, (b.len() - 1).to_i32(), -1)
+}
+pub fn Stmt.bind_opt(s: Stmt, i: i32, t: Option<str>) needs { Sql } {
+    if t is .Some(x) { s.bind_text(i, x) } else { let _ = Sql.bind_null(s.st, i) }
+}
+pub fn Stmt.bind_i64(s: Stmt, i: i32, v: i64) needs { Sql } { let _ = Sql.bind_i64(s.st, i, v) }
+pub fn Stmt.bind_f64(s: Stmt, i: i32, v: Option<f64>) needs { Sql } {
+    let _ = if v is .Some(x) { Sql.bind_f64(s.st, i, x) } else { Sql.bind_null(s.st, i) }
+}
+pub fn Stmt.text(s: Stmt, i: i32) -> str needs { Sql, Px } { text_at(Sql.column_text(s.st, i)) }
+pub fn Stmt.i64(s: Stmt, i: i32) -> i64 needs { Sql } { Sql.column_i64(s.st, i) }
+pub fn Stmt.f64(s: Stmt, i: i32) -> f64 needs { Sql } { Sql.column_f64(s.st, i) }
+pub fn Stmt.f64_opt(s: Stmt, i: i32) -> Option<f64> needs { Sql } {
+    if Sql.column_type(s.st, i) == NULL_TYPE { .None } else { .Some(Sql.column_f64(s.st, i)) }
+}
+
+pub fn db_init(path: str) -> bool needs { Sql } {
+    let .Some(db) = Db.open(path) else { return false }
+    defer db.close()
+    let ok = db.exec(SCHEMA)
+    // ReplayGain columns, for databases made before they existed; failing is harmless when they are
+    // there. rg_src: NULL not looked at yet, 1 from tags, 2 measured, -1 couldn't be measured.
+    for c in ["rg_track REAL", "rg_album REAL", "rg_tpeak REAL", "rg_apeak REAL", "rg_src INTEGER"] {
+        let _ = db.exec("ALTER TABLE tracks ADD COLUMN $c")
+    }
+    ok
+}
+
+pub fn meta_get(path: str, key: str) -> Option<str> needs { Sql, Px } {
+    let db = Db.open(path)?
+    defer db.close()
+    let st = db.prepare("SELECT value FROM meta WHERE key=?")
+    defer st.finish()
+    st.bind_text(1, key)
+    if st.step() == ROW && Sql.column_type(st.st, 0) != NULL_TYPE { .Some(st.text(0)) } else { .None }
+}
+
+pub fn meta_set(path: str, key: str, value: str) needs { Sql } {
+    let .Some(db) = Db.open(path) else { return }
+    defer db.close()
+    let st = db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)")
+    defer st.finish()
+    st.bind_text(1, key)
+    st.bind_text(2, value)
+    let _ = st.step()
+}
+
+pub fn db_folders(path: str) -> Vec<str> needs { Sql, Px } {
+    let list: Vec<str> = []
+    let .Some(db) = Db.open(path) else { return list }
+    defer db.close()
+    let st = db.prepare("SELECT path FROM folders ORDER BY path")
+    defer st.finish()
+    while st.step() == ROW { list.push(st.text(0)) }
+    list
+}
+
+/// How many rows it changed, -1 when it failed.
+fn folder_exec(path: str, sql: str, folder: str) -> i32 needs { Sql } {
+    let .Some(db) = Db.open(path) else { return -1 }
+    defer db.close()
+    let st = db.prepare(sql)
+    defer st.finish()
+    st.bind_text(1, folder)
+    if st.step() == DONE { db.changes() } else { -1 }
+}
+pub fn db_add_folder(path: str, folder: str) -> i32 needs { Sql } {
+    folder_exec(path, "INSERT OR IGNORE INTO folders(path) VALUES(?)", folder)
+}
+pub fn db_remove_folder(path: str, folder: str) -> i32 needs { Sql } {
+    folder_exec(path, "DELETE FROM folders WHERE path=?", folder)
+}
+
+/// All or none, so a failure leaves rows for the rescan, not half of them.
+pub fn db_remove_tracks(path: str, ids: [i64]) -> bool needs { Sql } {
+    let .Some(db) = Db.open(path) else { return false }
+    defer db.close()
+    if !db.exec("BEGIN") { return false }
+    let st = db.prepare("DELETE FROM tracks WHERE id=?")
+    let ok = st.ok()
+    for id in ids {
+        st.bind_i64(1, id)
+        if st.step() != DONE { ok = false }
+        st.reset()
+    }
+    st.finish()
+    if ok && db.exec("COMMIT") { return true }
+    let _ = db.exec("ROLLBACK")
+    false
+}

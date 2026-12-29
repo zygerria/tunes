@@ -1,0 +1,1144 @@
+/// The program's state, and what the keys do to it. ui.blood draws it, main.blood runs it.
+namespace tunes
+
+const WHITE: u32 = 0x02ffffff
+
+pub const V_ARTISTS: u64 = 0
+pub const V_ALBUMS: u64 = 1
+pub const V_PLAYING: u64 = 2
+
+pub const SORTS: [str; 6] = ["artist", "title", "newest", "oldest", "recently added", "longest"]
+pub const ASORTS: [str; 4] = ["name", "most albums", "most tracks", "recently added"]
+pub const RGS: [str; 3] = ["album", "track", "off"]
+pub const ONOFF: [str; 2] = ["off", "on"]
+const RG_ALBUM: u64 = 0
+const RG_OFF: u64 = 2
+
+/// A list on screen: the row selected, the first one shown, and how many fit.
+@derive(Copy)
+pub struct List { sel: i64 = 0, top: i64 = 0, h: i64 = 0 }
+
+// App.lists
+pub const L_ARTIST: u64 = 0
+pub const L_ARTALB: u64 = 1
+pub const L_ARTTRK: u64 = 2
+pub const L_ALBUM: u64 = 3
+pub const L_ALBTRK: u64 = 4
+pub const L_QUEUE: u64 = 5
+pub const L_FOLDERS: u64 = 6
+pub const L_RESULTS: u64 = 7
+
+/// What D asked about, waiting for y; the library can't reload meanwhile. side: sidecar files that go
+/// along, first the name of one.
+pub struct Doomed { tracks: Vec<u64>, name: str, sub: str, side: u64 = 0, first: str = "" }
+
+pub linear struct App {
+    db: str,
+    fifo_path: str,
+    /// where commands come from: see App.remote
+    fifo: i32 = -1,
+    fifo_buf: Vec<u8> = [],
+    folders: Vec<str> = [],
+    lib: Library = Library {},
+    pl: Player,
+    scan: Option<Scan> = .None,
+    loud: Option<Loud> = .None,
+    rescan_pending: bool = false,
+    /// the running scan was not asked for: stay quiet if it finds nothing
+    auto_scan: bool = false,
+    /// when the last change settled enough to rescan
+    watch_due: Option<f64> = .None,
+    watch: Watch = Watch {},
+    covers: Covers,
+    ueb: Ueb = Ueb {},
+    vis: Vis = Vis {},
+    ly: Lyrics = Lyrics {},
+    scr: Screen = Screen {},
+
+    view: u64 = 0,
+    focus: [u64; 3] = [0; 3],
+    lists: [List; 8] = [List {}; 8],
+    sort_mode: u64 = 0,
+    artist_sort: u64 = 0,
+    album_order: Vec<u64> = [],
+    artist_order: Vec<u64> = [],
+    queue: Vec<u64> = [],
+    qpos: Option<u64> = .None,
+    /// 0 off, 1 queue, 2 track
+    loop_mode: u64 = 0,
+    rg_mode: u64 = 0,
+    /// tracks skipped in a row because they would not play: see App.skip_failed
+    skips: u64 = 0,
+
+    /// the search box is open, with what is typed in it and the entries that match, see App.entry_line
+    searching: bool = false,
+    query: Vec<u8> = [],
+    results: Vec<u64> = [],
+    show_help: bool = false,
+    show_folders: bool = false,
+    /// the folder being typed, while one is
+    input: Option<Vec<u8>> = .None,
+    folder_err: str = "",
+    /// d asked to remove the folder under the cursor, which has this many tracks: waiting for y
+    rm_ask: Option<u64> = .None,
+    del: Option<Doomed> = .None,
+    /// the tunes --m that m started, while it runs
+    menu: Option<i32> = .None,
+    msg: str = "",
+    msg_at: f64 = 0.0,
+    quit: bool = false,
+
+    /// L: look the playing track up on lrclib.net. Off until the user says so.
+    lyrics_on: bool = false,
+    /// [ ]: s the lyrics show earlier (+) or later (-) than their timing says, and the track that holds
+    /// for: another one starts on time
+    nudge: f64 = 0.0,
+    nudge_id: i64 = -1,
+    /// the track the lyrics follow, and since when it and lyrics_room both held
+    ly_seen: i64 = -1,
+    ly_since: f64 = 0.0,
+
+    // what the last frame showed: see ui.blood
+    /// the visualizer (lyrics take its place)
+    vis_shown: bool = false,
+    /// the Playing view with room for lyrics
+    lyrics_room: bool = false,
+    bg_dark: bool = true,
+    /// the terminal background's relative luminance: black until it says otherwise
+    bg_lum: f64 = 0.0,
+    accent: u32 = WHITE,
+    play_accent: u32 = WHITE,
+    /// the browse pane's cover box, 0 x 0 when it has none
+    pane_cols: i64 = 0,
+    pane_rows: i64 = 0,
+    /// ms left while the selection moves: browse covers wait, so scrolling past them decodes none
+    cover_wait: i64 = 0,
+    /// the album the pane showed, and since when
+    pane_album: Option<u64> = .None,
+    pane_since: f64 = 0.0,
+    /// cover for ueberzugpp to show over the cells left for it
+    img: Option<(str, Place)> = .None,
+}
+
+// ---- small helpers ----
+
+pub fn plural(n: u64, one: str) -> str { if n == 1 { "$n $one" } else { "$n ${one}s" } }
+
+/// A name as shown: tags list several artists as "a;b".
+pub fn shown(s: str) -> str {
+    if !s.contains(";") { return s.clone() }
+    let o = ""
+    let first = true
+    for part in s.split(";") {
+        if first { o.push(part) } else { o.push(", ${std.text.trim_start(part)}") }
+        first = false
+    }
+    o
+}
+
+fn bytes_of(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    b.to_vec()
+}
+fn lossy(b: [u8]) -> str { std.text.from_utf8_lossy(b) }
+
+/// Takes the last character off what is being typed.
+fn drop_char(mut b: Vec<u8>) {
+    while b.len() > 0 && is_cont(b[b.len() - 1]) { let _ = b.pop() ?? 0 }
+    let _ = b.pop() ?? 0
+}
+fn typed(k: i32) -> bool { k >= 32 && k < 256 && k != 127 }
+
+pub fn App.say(mut a: App, text: str) needs { std.sys.Clock } {
+    a.msg = text.clone()
+    a.msg_at = now_s()
+}
+
+pub fn App.clamp(mut a: App, l: u64, count: u64) {
+    let x = a.lists[l]
+    let n = count.to_i64()
+    let h = std.num.max(x.h, 1)
+    x.sel = std.num.max(std.num.min(x.sel, n - 1), 0)
+    x.top = std.num.min(x.top, x.sel)
+    if x.sel >= x.top + h { x.top = x.sel - h + 1 }
+    x.top = std.num.max(std.num.min(x.top, n - h), 0)
+    a.lists[l] = x
+}
+fn App.rewind(mut a: App, l: u64) {
+    a.lists[l].sel = 0
+    a.lists[l].top = 0
+}
+fn App.row(a: App, l: u64) -> u64 { std.num.max(a.lists[l].sel, 0).to_u64() }
+
+// ---- the library as shown ----
+
+pub fn App.cur_artist(a: App) -> Option<u64> { a.artist_order.get_cloned(a.row(L_ARTIST)) }
+pub fn App.artist_album(a: App) -> Option<u64> { a.lib.artists[a.cur_artist()?].albums.get_cloned(a.row(L_ARTALB)) }
+pub fn App.albums_album(a: App) -> Option<u64> { a.album_order.get_cloned(a.row(L_ALBUM)) }
+pub fn App.playing_track(a: App) -> Option<u64> { a.queue.get_cloned(a.qpos?) }
+fn App.count_of(a: App, album: Option<u64>) -> u64 { if album is .Some(al) { a.lib.albums[al].ntracks } else { 0 } }
+/// who a track is by, as shown
+pub fn App.by(a: App, t: u64) -> str {
+    let x = a.lib.names[a.lib.tracks[t].artist].clone()
+    shown(if x.len() > 0 { x } else { a.lib.names[a.lib.tracks[t].group].clone() })
+}
+pub fn App.galbum(a: App, t: u64) -> str { a.lib.names[a.lib.tracks[t].galbum].clone() }
+
+/// The list with the focus, and how many rows it has.
+pub fn App.cur_list(a: App) -> (u64, u64) {
+    if a.view == V_PLAYING { return (L_QUEUE, a.queue.len()) }
+    if a.view == V_ALBUMS {
+        return if a.focus[V_ALBUMS] == 0 { (L_ALBUM, a.lib.albums.len()) } else { (L_ALBTRK, a.count_of(a.albums_album())) }
+    }
+    match a.focus[V_ARTISTS] {
+        0 => (L_ARTIST, a.lib.artists.len()),
+        1 => (L_ARTALB, if a.cur_artist() is .Some(ar) { a.lib.artists[ar].albums.len() } else { 0 }),
+        _ => (L_ARTTRK, a.count_of(a.artist_album())),
+    }
+}
+
+fn App.clamp_all(mut a: App) {
+    let n = a.lib.artists.len()
+    a.clamp(L_ARTIST, n)
+    let k = if a.cur_artist() is .Some(ar) { a.lib.artists[ar].albums.len() } else { 0 }
+    a.clamp(L_ARTALB, k)
+    let t = a.count_of(a.artist_album())
+    a.clamp(L_ARTTRK, t)
+    let m = a.lib.albums.len()
+    a.clamp(L_ALBUM, m)
+    let u = a.count_of(a.albums_album())
+    a.clamp(L_ALBTRK, u)
+    let q = a.queue.len()
+    a.clamp(L_QUEUE, q)
+}
+
+fn by_f64(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Ties, and the artist sort, fall back to the library's order: artists by name, albums by artist then name.
+fn album_cmp(lib: Library, mode: u64, i: u64, j: u64) -> std.Ordering {
+    let x = lib.albums[i]
+    let y = lib.albums[j]
+    match mode {
+        1 => casecmp(lib.names[x.name], lib.names[y.name]),
+        2 | 3 => if x.year == y.year {
+            .Equal
+        } else if x.year == 0 || y.year == 0 {
+            // no year goes last either way
+            if x.year == 0 { .Greater } else { .Less }
+        } else if mode == 2 {
+            y.year.cmp(x.year)
+        } else {
+            x.year.cmp(y.year)
+        },
+        4 => y.added.cmp(x.added),
+        5 => by_f64(y.duration, x.duration),
+        _ => .Equal,
+    }
+}
+fn artist_cmp(lib: Library, mode: u64, i: u64, j: u64) -> std.Ordering {
+    match mode {
+        1 => lib.artists[j].albums.len().cmp(lib.artists[i].albums.len()),
+        2 => lib.artists[j].ntracks.cmp(lib.artists[i].ntracks),
+        3 => lib.artists[j].added.cmp(lib.artists[i].added),
+        _ => .Equal,
+    }
+}
+pub fn App.sort_lists(mut a: App) {
+    let al = [i for i in 0..a.lib.albums.len()]
+    al.sort_by { i, j => album_cmp(a.lib, a.sort_mode, i, j).then(i.cmp(j)) }
+    a.album_order = move al
+    let ar = [i for i in 0..a.lib.artists.len()]
+    ar.sort_by { i, j => artist_cmp(a.lib, a.artist_sort, i, j).then(i.cmp(j)) }
+    a.artist_order = move ar
+}
+
+// ---- playing ----
+
+/// dB to play track i at: its ReplayGain (album or track), lowered if needed so the peak stays at or
+/// under full scale. With ReplayGain off only that lowering is left, which keeps lossy files whose
+/// decoded peaks go past full scale from clipping.
+fn App.track_gain(a: App, i: u64) -> f64 {
+    let t = a.lib.tracks[i].rg
+    let al = a.lib.tracks[i].alb
+    let g = 0.0
+    let pk = t.tpeak ?? 0.0
+    if a.rg_mode == RG_ALBUM && a.lib.albums[al].gain is .Some(_) {
+        g = a.lib.albums[al].gain ?? 0.0
+        pk = a.lib.albums[al].peak ?? pk
+    } else if a.rg_mode != RG_OFF {
+        g = t.tgain ?? 0.0
+    }
+    if pk > 0.0 { g = std.f64.min(g, -20.0 * std.f64.log10(pk)) }
+    // tags are untrusted, and a library from before they were checked can still hold any value
+    if !std.f64.is_finite(g) { return 0.0 }
+    std.f64.clamp(g, -30.0, 20.0)
+}
+
+fn App.cue(a: App, i: u64) -> Cue { Cue { path: a.lib.tracks[i].path.clone(), gain: a.track_gain(i) } }
+
+pub fn App.play_at(mut a: App, i: u64) needs { Px } {
+    if i >= a.queue.len() { return }
+    a.qpos = .Some(i)
+    a.lists[L_QUEUE].sel = i.to_i64()
+    let c = a.cue(a.queue[i])
+    a.pl.play(c.path, c.gain)
+}
+
+fn App.set_queue(mut a: App, move tracks: Vec<u64>, start: u64) needs { Px } {
+    if tracks.len() == 0 { return }
+    a.queue = move tracks
+    a.skips = 0
+    a.play_at(start)
+}
+
+fn App.append_queue(mut a: App, tracks: [u64]) needs { Px, std.sys.Clock } {
+    if tracks.len() == 0 { return }
+    let idle = a.pl.status().state == PlayState.Stopped
+    let at = a.queue.len()
+    for t in tracks { a.queue.push(t) }
+    a.say("added ${plural(tracks.len(), "track")} to queue")
+    if idle { a.play_at(at) }
+}
+
+fn App.album_tracks(a: App, al: u64) -> Vec<u64> {
+    let from = a.lib.albums[al].first
+    [i for i in from..from + a.lib.albums[al].ntracks]
+}
+fn App.artist_tracks(a: App, ar: u64) -> Vec<u64> {
+    let o: Vec<u64> = []
+    for al in a.lib.artists[ar].albums { for t in a.album_tracks(al) { o.push(t) } }
+    o
+}
+
+/// What enter plays in the library views, and from which of it.
+fn App.selection(a: App) -> (Vec<u64>, u64) {
+    let artists = a.view == V_ARTISTS
+    if artists && a.focus[V_ARTISTS] == 0 {
+        return if a.cur_artist() is .Some(ar) { (a.artist_tracks(ar), 0) } else { ([], 0) }
+    }
+    let .Some(al) = if artists { a.artist_album() } else { a.albums_album() } else { return ([], 0) }
+    let start = if a.on_track() { a.row(if artists { L_ARTTRK } else { L_ALBTRK }) } else { 0 }
+    (a.album_tracks(al), start)
+}
+/// The focus is on a library view's track list.
+fn App.on_track(a: App) -> bool { (a.view == V_ARTISTS && a.focus[V_ARTISTS] == 2) || (a.view == V_ALBUMS && a.focus[V_ALBUMS] == 1) }
+
+fn App.activate(mut a: App, append: bool) needs { Px, std.sys.Clock } {
+    if a.view == V_PLAYING {
+        let i = a.row(L_QUEUE)
+        if !append { a.play_at(i) }
+        return
+    }
+    let (tracks, start) = a.selection()
+    if !append {
+        a.set_queue(move tracks, start)
+    } else if a.on_track() && start < tracks.len() {
+        a.append_queue([tracks[start]])
+    } else {
+        a.append_queue(tracks)
+    }
+}
+
+/// Queue index that plays after i finishes on its own.
+fn App.after(a: App, i: Option<u64>) -> Option<u64> {
+    let at = i?
+    if at >= a.queue.len() { return .None }
+    if a.loop_mode == 2 { return .Some(at) }
+    if at + 1 < a.queue.len() { return .Some(at + 1) }
+    if a.loop_mode == 1 { .Some(0) } else { .None }
+}
+
+pub fn App.sync_next(mut a: App) {
+    let next: Option<Cue> = if a.after(a.qpos) is .Some(i) { .Some(a.cue(a.queue[i])) } else { .None }
+    a.pl.set_next(move next)
+}
+
+/// The track after the one playing, for n and for tracks that would not play.
+fn App.following(a: App) -> Option<u64> {
+    let i = if a.qpos is .Some(q) { q + 1 } else { 0 }
+    if i < a.queue.len() { .Some(i) } else if a.loop_mode == 1 { .Some(0) } else { .None }
+}
+
+/// The track would not play (moved, damaged, on a drive that's gone): say which and go on to the next,
+/// once round the queue at most, so a queue of nothing but such files ends instead of going round.
+fn App.skip_failed(mut a: App) needs { Px, std.sys.Clock } {
+    let .Some(pt) = a.playing_track() else { return }
+    let .Some(i) = a.following() else { return }
+    a.skips += 1
+    // stays stopped, the footer naming the track and why
+    if a.skips >= a.queue.len() { return }
+    let why = a.pl.status().err
+    a.say("skipped ${a.lib.tracks[pt].title}: $why")
+    a.play_at(i)
+}
+
+fn App.prev_track(mut a: App) needs { Px } {
+    let .Some(q) = a.qpos else { return }
+    let st = a.pl.status()
+    a.play_at(if (st.state != PlayState.Stopped && st.pos > 3.0) || q == 0 { q } else { q - 1 })
+}
+
+/// What the player did by itself since the last frame.
+pub fn App.follow_player(mut a: App) needs { Px, std.sys.Clock } {
+    let (advanced, finished, failed) = a.pl.take_events()
+    for _ in 0..advanced {
+        if a.after(a.qpos) is .Some(i) {
+            a.qpos = .Some(i)
+            a.lists[L_QUEUE].sel = i.to_i64()
+        }
+    }
+    if finished { if a.after(a.qpos) is .Some(i) { a.play_at(i) } }
+    if failed { a.skip_failed() }
+}
+
+// ---- search ----
+
+/// What search goes through: the songs, then the albums, then the artists, numbered in that order.
+/// Songs first, as what a menu is mostly for: dmenu keeps this order among equally good matches.
+@derive(Copy)
+pub enum Entry { Song(u64), Album(u64), Artist(u64) }
+
+pub fn Library.entries(l: Library) -> u64 { l.tracks.len() + l.albums.len() + l.artists.len() }
+pub fn Library.entry(l: Library, e: u64) -> Entry {
+    let songs = l.tracks.len()
+    let albums = songs + l.albums.len()
+    if e < songs { .Song(e) } else if e < albums { .Album(e - songs) } else { .Artist(e - albums) }
+}
+
+/// An entry as one line: "title · artist · album", "album · artist (album)" or "artist (artist)", the
+/// kind left off without tag. Names lead, so dmenu puts first those starting with what is typed.
+pub fn Library.entry_line(l: Library, e: u64, tag: bool) -> str {
+    let line = match l.entry(e) {
+        .Song(i) => {
+            let by = l.names[l.tracks[i].artist].clone()
+            if by.len() == 0 { by = l.names[l.tracks[i].group].clone() }
+            "${l.tracks[i].title} · ${shown(by)} · ${l.names[l.tracks[i].galbum]}"
+        }
+        .Album(i) => "${l.names[l.albums[i].name]} · ${shown(l.names[l.albums[i].artist])}${if tag { " (album)" } else { "" }}",
+        .Artist(i) => "${shown(l.names[l.artists[i].name])}${if tag { " (artist)" } else { "" }}",
+    }
+    if line.contains("\n") || line.contains("\r") || line.contains("\t") {
+        line.replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    } else {
+        line
+    }
+}
+
+/// How well a query matches a line, as dmenu -i ranks: 0 all of it, 1 its start is the first word, 2
+/// every word is in it; .None when one isn't.
+pub fn rank(line: str, words: [str], whole: str) -> Option<u64> {
+    for w in words { let _ = std.text.find_fold_from(line, w, 0) catch { std.NotFound => return .None } }
+    if std.text.eq_ignore_ascii_case(line, whole) { return .Some(0) }
+    let b: [u8] = line
+    if words.len() > 0 && words[0].len() <= b.len() && std.bytes.eq_ignore_ascii_case(b, 0, words[0].len(), words[0]) { .Some(1) } else { .Some(2) }
+}
+fn words_of(q: str) -> Vec<str> { [w.clone() for w in q.split(" ") if w.len() > 0] }
+
+fn App.search_update(mut a: App) {
+    let q = std.text.trim_start(lossy(a.query))
+    let words = words_of(q)
+    let by_rank: [Vec<u64>; 3] = [[], [], []]
+    for e in 0..a.lib.entries() {
+        if rank(a.lib.entry_line(e, true), words, q) is .Some(r) { by_rank[r].push(e) }
+    }
+    a.results = []
+    for r in 0u64..3 { for e in by_rank[r] { a.results.push(e) } }
+    a.rewind(L_RESULTS)
+}
+
+/// The entry a menu's pick names: the one whose line it is, else the best match for words typed in.
+pub fn Library.find_entry(l: Library, s: str) -> Option<u64> {
+    let words = words_of(s)
+    let best: Option<u64> = .None
+    let best_rank: u64 = 3
+    for e in 0..l.entries() {
+        let line = l.entry_line(e, true)
+        if line == s { return .Some(e) }
+        if rank(line, words, s) is .Some(r) {
+            if r < best_rank {
+                best = .Some(e)
+                best_rank = r
+            }
+        }
+    }
+    best
+}
+
+/// Plays an entry as enter would: a song and the rest of its album after it, an album, an artist.
+fn App.play_entry(mut a: App, e: u64) needs { Px } {
+    match a.lib.entry(e) {
+        .Song(i) => {
+            let al = a.lib.tracks[i].alb
+            let start = i - a.lib.albums[al].first
+            let tracks = a.album_tracks(al)
+            a.set_queue(move tracks, start)
+        }
+        .Album(i) => {
+            let tracks = a.album_tracks(i)
+            a.set_queue(move tracks, 0)
+        }
+        .Artist(i) => {
+            let tracks = a.artist_tracks(i)
+            a.set_queue(move tracks, 0)
+        }
+    }
+}
+
+/// Selects l's item i, in the middle of the list when it can be.
+fn App.center(mut a: App, l: u64, i: u64) {
+    a.lists[l].sel = i.to_i64()
+    a.lists[l].top = i.to_i64() - a.lists[l].h / 2
+}
+
+/// Shows entry e in the library: an artist in Artists; an album or a song in Artists when that is the
+/// view, else in Albums.
+fn App.reveal(mut a: App, e: u64) {
+    let (art, alb, trk): (Option<u64>, Option<u64>, Option<u64>) = match a.lib.entry(e) {
+        .Song(i) => (.None, .Some(a.lib.tracks[i].alb), .Some(i - a.lib.albums[a.lib.tracks[i].alb].first)),
+        .Album(i) => (.None, .Some(i), .None),
+        .Artist(i) => (.Some(i), .None, .None),
+    }
+    a.rewind(L_ARTALB)
+    a.rewind(L_ARTTRK)
+    a.rewind(L_ALBTRK)
+    if alb is .Some(al) {
+        if a.view != V_ARTISTS {
+            a.view = V_ALBUMS
+            a.focus[V_ALBUMS] = if trk is .Some(_) { 1 } else { 0 }
+            if a.album_order.find_index({ x => x == al }) is .Some(i) { a.center(L_ALBUM, i) }
+            if trk is .Some(t) { a.center(L_ALBTRK, t) }
+            a.clamp_all()
+            return
+        }
+        art = a.lib.artists.find_index({ x => x.albums.contains(al) })
+    }
+    a.view = V_ARTISTS
+    a.focus[V_ARTISTS] = if trk is .Some(_) { 2 } else if alb is .Some(_) { 1 } else { 0 }
+    if art is .Some(ar) {
+        if a.artist_order.find_index({ x => x == ar }) is .Some(i) { a.center(L_ARTIST, i) }
+        if alb is .Some(al) { if a.lib.artists[ar].albums.find_index({ x => x == al }) is .Some(i) { a.center(L_ARTALB, i) } }
+    }
+    if trk is .Some(t) { a.center(L_ARTTRK, t) }
+    a.clamp_all()
+}
+
+fn App.search_key(mut a: App, k: i32) {
+    let page = if a.lists[L_RESULTS].h > 1 { a.lists[L_RESULTS].h - 1 } else { 10 }
+    let before = a.query.len()
+    match k {
+        K_ESC | 3 => {
+            a.searching = false
+            return
+        }
+        K_ENTER => {
+            a.searching = false
+            if a.results.get_cloned(a.row(L_RESULTS)) is .Some(e) { a.reveal(e) }
+            return
+        }
+        K_UP | 16 => a.lists[L_RESULTS].sel -= 1,
+        K_DOWN | 14 => a.lists[L_RESULTS].sel += 1,
+        K_PGUP => a.lists[L_RESULTS].sel -= page,
+        K_PGDN => a.lists[L_RESULTS].sel += page,
+        K_BS => drop_char(mut a.query),
+        // ctrl-w: the last word
+        23 => {
+            while a.query.len() > 0 && a.query[a.query.len() - 1] == ' ' { let _ = a.query.pop() ?? 0 }
+            while a.query.len() > 0 && a.query[a.query.len() - 1] != ' ' { let _ = a.query.pop() ?? 0 }
+        }
+        // ctrl-u
+        21 => a.query.clear(),
+        _ => if typed(k) && a.query.len() < 255 { a.query.push(k.to_u8()) },
+    }
+    if a.query.len() != before { a.search_update() }
+    let n = a.results.len()
+    a.clamp(L_RESULTS, n)
+}
+
+// ---- commands from outside, and the menu ----
+
+/// A command sent to the fifo, one line each: "play <pick>" plays what find_entry finds for it,
+/// "msg <text>" shows text in the header.
+fn App.remote(mut a: App, line: str) needs { Px, std.sys.Clock } {
+    if line.starts_with("play ") {
+        let pick = line[5..].clone()
+        if a.lib.find_entry(pick) is .Some(e) { a.play_entry(e) } else { a.say("nothing found for $pick") }
+    } else if line.starts_with("msg ") {
+        let text = line[4..].clone()
+        a.say(text)
+    }
+}
+
+pub fn App.remote_poll(mut a: App) needs { Px, std.sys.Clock } {
+    if a.fifo < 0 { return }
+    while read_fd(a.fifo, 4096) is .Some(b) {
+        if b.len() == 0 { break }
+        a.fifo_buf.push_bytes(b)
+        while std.bytes.find_byte_opt(a.fifo_buf, 10) is .Some(nl) {
+            let line = lossy(a.fifo_buf[..nl])
+            a.fifo_buf = a.fifo_buf[nl + 1..].to_vec()
+            a.remote(line)
+        }
+        // no end to the line: not one of ours
+        if a.fifo_buf.len() > 8192 { a.fifo_buf.clear() }
+    }
+}
+
+/// Whether fd is a fifo of this user's.
+pub fn our_fifo(fd: i32) -> bool needs { Px } {
+    let st: [u64; 32] = [0; 32]
+    // struct stat has the mode and the owner in its fourth word
+    Px.fstat(fd, mut st) == 0 && (st[3] & 0xf000) == 0x1000 && (st[3] >> 32) == Px.getuid().to_u64()
+}
+
+pub fn App.fifo_open(mut a: App) needs { Px } {
+    let _ = Px.mkfifo(cs(a.fifo_path), 0x180) // 0600; it may be there already
+    // for writing too: with a writer of its own it never sees the input end when senders close it
+    a.fifo = Px.open(cs(a.fifo_path), O_RDWR | O_NONBLOCK | O_CLOEXEC, 0)
+    if a.fifo >= 0 && !our_fifo(a.fifo) {
+        close_fd(a.fifo)
+        a.fifo = -1
+    }
+}
+
+/// m: tunes --m, as a hotkey runs it. Its pick comes back through the fifo.
+fn App.menu_spawn(mut a: App) needs { Px, std.sys.Clock, std.sys.Fs } {
+    if a.menu is .Some(_) { return }
+    // a group of its own, so quit ends its dmenu too
+    a.menu = Child { argv: ["tunes", "--m"], exe: "/proc/self/exe", group: true }.spawn()
+    if a.menu is .None { a.say("could not open the menu") }
+}
+
+// ---- the library changing ----
+
+pub fn App.reload(mut a: App) needs { Px, Sql } {
+    let new = Library.load(a.db)
+    let artist = if a.cur_artist() is .Some(i) { a.lib.names[a.lib.artists[i].name].clone() } else { "" }
+    let album = if a.albums_album() is .Some(i) { (a.lib.names[a.lib.albums[i].name].clone(), a.lib.names[a.lib.albums[i].artist].clone()) } else { ("", "") }
+    let queue: Vec<u64> = []
+    let pos: Option<u64> = .None
+    for i in 0..a.queue.len() {
+        let q = a.queue[i]
+        if new.find(a.lib.tracks[q].id) is .Some(t) {
+            // a deleted track's id can come back
+            if new.tracks[t].path != a.lib.tracks[q].path { continue }
+            if a.qpos is .Some(p) { if p == i { pos = .Some(queue.len()) } }
+            queue.push(t)
+        }
+    }
+    a.queue = move queue
+    a.qpos = pos
+    a.lib = move new
+    a.sort_lists()
+    if a.artist_order.find_index({ i => a.lib.names[a.lib.artists[i].name] == artist }) is .Some(i) { a.lists[L_ARTIST].sel = i.to_i64() }
+    if a.album_order.find_index({ i => a.lib.names[a.lib.albums[i].name] == album.0 && a.lib.names[a.lib.albums[i].artist] == album.1 }) is .Some(i) {
+        a.lists[L_ALBUM].sel = i.to_i64()
+    }
+    a.pane_album = .None
+    a.clamp_all()
+    // its results were the old library's
+    if a.searching { a.search_update() }
+    // the old library, and sqlite's cache, in holes the heap would keep
+    let _ = Px.malloc_trim(size(0))
+}
+
+pub fn App.start_scan(mut a: App) needs { Px, Av, Sql, std.sys.Clock, std.sys.Fs, std.sys.Threads } {
+    if a.scan is .Some(_) {
+        a.rescan_pending = true
+        return
+    }
+    a.auto_scan = false
+    let none = std.mem.replace(mut a.scan, Scan.start(a.db, a.folders))
+    if move none is .Some(s) { let _ = s.finish() }
+    if a.scan is .None { a.say("could not start update") }
+}
+
+pub fn App.start_loud(mut a: App) needs { Px, Av, Sql, std.sys.Clock, std.sys.Threads } {
+    if a.loud is .Some(_) { return }
+    let none = std.mem.replace(mut a.loud, Loud.start(a.db))
+    if move none is .Some(l) { let _ = l.finish() }
+}
+
+pub fn App.scan_done(mut a: App) needs { Px, Av, Sql, std.sys.Clock, std.sys.Fs, std.sys.Threads } {
+    let over = if a.scan is .Some(s) { s.done() } else { false }
+    if !over { return }
+    let taken = std.mem.replace(mut a.scan, .None)
+    let (changed, removed, failed): (u64, u64, u64) = if move taken is .Some(s) { s.finish() } else { (0, 0, 0) }
+    let quiet = a.auto_scan && changed + removed + failed == 0
+    a.reload()
+    if a.rescan_pending {
+        a.rescan_pending = false
+        a.start_scan()
+    } else {
+        a.start_loud()
+    }
+    if !quiet { a.say("updated: $changed new or changed, $removed removed${if failed > 0 { ", $failed unreadable" } else { "" }}") }
+}
+
+/// Takes tracks' loudness as it is found, so their album's gain applies from its next track on.
+pub fn App.loud_poll(mut a: App) needs { std.sys.Clock } {
+    if a.loud is .None { return }
+    // asked before taking: what it finds in between is there next time
+    let (done, found): (bool, Vec<Loudness>) = if a.loud is .Some(l) { (l.done(), l.take()) } else { (false, []) }
+    a.lib.take_loudness(found)
+    if !done { return }
+    let taken = std.mem.replace(mut a.loud, .None)
+    let n: u64 = if move taken is .Some(l) { l.finish() } else { 0 }
+    if n > 0 { a.say("loudness known for $n more tracks") }
+}
+
+// ---- music folders ----
+
+pub fn App.load_folders(mut a: App) needs { Sql, Px } {
+    a.folders = db_folders(a.db)
+    let n = a.folders.len()
+    a.clamp(L_FOLDERS, n)
+}
+
+fn home_of(path: str) -> str needs { std.sys.Env } {
+    if path == "~" || path.starts_with("~/") {
+        if std.sys.Env.var("HOME") is .Some(h) { return "$h${path[1..]}" }
+    }
+    path.clone()
+}
+
+/// The folder a path names, without links or ~; .None when it isn't one.
+pub fn resolve_dir(path: str) -> Option<str> needs { Px, std.sys.Env, std.sys.Fs } {
+    let real = Px.realpath(cs(home_of(std.text.trim_matches(path, " "))), 0)
+    if real == 0 { return .None }
+    let dir = text_at(real)
+    Px.free(real)
+    let st = stat_of(dir)?
+    if st.kind is .Dir { .Some(dir) } else { .None }
+}
+
+fn App.add_folder(mut a: App, path: str) needs { Px, Av, Sql, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+    let .Some(real) = resolve_dir(path) else {
+        a.folder_err = "not a folder: $path"
+        return
+    }
+    if db_add_folder(a.db, real) <= 0 {
+        a.folder_err = "already added: $real"
+        return
+    }
+    a.folders_changed()
+    if a.folders.find_index({ f => f == real }) is .Some(i) { a.lists[L_FOLDERS].sel = i.to_i64() }
+}
+
+fn App.folders_changed(mut a: App) needs { Px, Av, Sql, std.sys.Clock, std.sys.Fs, std.sys.Threads } {
+    a.load_folders()
+    a.watch.start(a.folders)
+    a.start_scan()
+}
+
+/// Tab in the box a folder is typed in: as much as the folders that match have in common.
+pub fn complete(text: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let full = home_of(text)
+    let cut = try { full.rfind("/")? + 1 } catch { std.NotFound => 0 }
+    let dir = full[..cut].clone()
+    let base = full[cut..].clone()
+    let entries = std.sys.Fs.list(if cut > 0 { dir } else { "./" }) ?? []
+    let common: Option<str> = .None
+    let count = 0u64
+    for e in entries {
+        if !e.name.starts_with(base) || (e.name.starts_with(".") && !base.starts_with(".")) { continue }
+        let is_dir = if stat_of("$dir${e.name}") is .Some(s) { s.kind is .Dir } else { false }
+        if !is_dir { continue }
+        count += 1
+        let had = common ?? e.name.clone()
+        let n: u64 = 0
+        while n < had.len() && n < e.name.len() {
+            let len = std.text.decode_char(had, n).len
+            if n + len > e.name.len() || !e.name.is_char_boundary(n + len) || had[n..n + len] != e.name[n..n + len] { break }
+            n += len
+        }
+        common = .Some(had[..n].clone())
+    }
+    let c = common?
+    .Some("$dir$c${if count == 1 { "/" } else { "" }}")
+}
+
+fn App.input_key(mut a: App, k: i32, move text: Vec<u8>) needs { Px, Av, Sql, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+    a.input = .None
+    if k == K_ESC || k == 3 { return }
+    if k == K_ENTER {
+        if text.len() > 0 { a.add_folder(lossy(text)) }
+        return
+    }
+    if k == K_BS {
+        drop_char(mut text)
+    } else if k == K_TAB {
+        if complete(lossy(text)) is .Some(c) { text = bytes_of(c) }
+    } else if typed(k) && text.len() < 4095 {
+        text.push(k.to_u8())
+    }
+    a.input = .Some(move text)
+}
+
+fn App.folder_key(mut a: App, k: i32) needs { Px, Av, Sql, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+    let input = std.mem.replace(mut a.input, .None)
+    if move input is .Some(text) {
+        a.input_key(k, move text)
+        return
+    }
+    a.folder_err = ""
+    let at = a.row(L_FOLDERS)
+    if a.rm_ask is .Some(_) {
+        // the next scan drops every track under it, with their loudness and when they were added
+        a.rm_ask = .None
+        if (k == 'y' || k == 'Y') && at < a.folders.len() {
+            let _ = db_remove_folder(a.db, a.folders[at])
+            a.folders_changed()
+        }
+        return
+    }
+    match k {
+        'j' | K_DOWN => a.lists[L_FOLDERS].sel += 1,
+        'k' | K_UP => a.lists[L_FOLDERS].sel -= 1,
+        'a' => a.input = .Some(bytes_of("~/")),
+        'd' | 'x' | K_BS => if at < a.folders.len() {
+            let n: u64 = 0
+            for t in a.lib.tracks { if under(a.folders[at], t.path) { n += 1 } }
+            a.rm_ask = .Some(n)
+        },
+        'u' => a.start_scan(),
+        'f' | 'q' | 3 | K_ESC => a.show_folders = false,
+        _ => {}
+    }
+    let n = a.folders.len()
+    a.clamp(L_FOLDERS, n)
+}
+
+// ---- deleting ----
+
+/// D: asks about deleting the album or track under the cursor.
+fn App.ask_delete(mut a: App) needs { Px, std.sys.Clock, std.sys.Fs } {
+    if a.scan is .Some(_) {
+        a.say("wait for the update to finish before deleting")
+        return
+    }
+    if a.view == V_ARTISTS && a.focus[V_ARTISTS] == 0 {
+        a.say("pick an album or a track to delete")
+        return
+    }
+    let track: Option<u64> = .None
+    let album: Option<u64> = .None
+    if a.view == V_PLAYING {
+        track = a.queue.get_cloned(a.row(L_QUEUE))
+    } else {
+        let (tracks, start) = a.selection()
+        if tracks.len() == 0 { return }
+        if a.on_track() { track = tracks.get_cloned(start) } else { album = .Some(a.lib.tracks[tracks[0]].alb) }
+    }
+    let d = Doomed { tracks: [], name: "", sub: "" }
+    if track is .Some(t) {
+        d.tracks.push(t)
+        d.name = a.lib.tracks[t].title.clone()
+        d.sub = "${a.by(t)} · ${a.galbum(t)}"
+    } else if album is .Some(al) {
+        // tracks with no album tag all land in one "Unknown Album", from anywhere in the library
+        d.tracks = a.album_tracks(al)
+        for t in d.tracks {
+            if a.lib.names[a.lib.tracks[t].album].len() == 0 {
+                a.say("tracks with no album tag aren't one album: delete them one at a time")
+                return
+            }
+        }
+        d.name = a.lib.names[a.lib.albums[al].name].clone()
+        d.sub = "${shown(a.lib.names[a.lib.albums[al].artist])} · ${plural(d.tracks.len(), "track")}"
+    } else {
+        return
+    }
+    let paths = a.paths_of(d.tracks)
+    let gone: Vec<str> = []
+    for p in paths { prune(p, a.folders, .Preview, paths, mut gone, mut d.side, mut d.first) }
+    a.del = .Some(move d)
+}
+
+fn App.paths_of(a: App, tracks: [u64]) -> Vec<str> { [a.lib.tracks[t].path.clone() for t in tracks] }
+
+const SIDECARS: [str; 17] = [
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "cue", "log", "m3u", "m3u8",
+    "nfo", "txt", "accurip", "sfv", "md5", "ffp", "pdf",
+]
+/// What a folder may still hold and be thrown away along with its music.
+fn is_sidecar(name: str) -> bool {
+    let dot = name.rfind(".") ?? 0
+    if dot == 0 { return false }
+    let ext = std.text.ascii_lower_str(name[dot + 1..].clone())
+    SIDECARS.any { x => x == ext }
+}
+
+/// Preview only walks, as if the files had been deleted.
+@derive(Copy, Eq)
+pub enum Sweep { Preview, Delete }
+
+/// Whether dir is left with nothing but sidecars. Counts them into n, notes one's name, and with Delete
+/// deletes them. In a Preview, files in dying and folders in gone count as not there. A symlink is only
+/// ever the link itself, and a name that can't be read counts as something else, which keeps the folder.
+fn sweep(dir: str, how: Sweep, dying: [str], gone: [str], mut n: u64, mut first: str) -> bool needs { Px, std.sys.Fs } {
+    let list = std.sys.Fs.list_lossless(dir) catch { std.sys.IoError { .. } => return false }
+    if list.invalid.len() > 0 { return false }
+    let side: Vec<str> = []
+    for e in list.entries {
+        let p = "$dir/${e.name}"
+        if how == Sweep.Preview && ((dying.any { x => x == p }) || (gone.any { x => x == p })) { continue }
+        if e.kind is .Dir || is_audio(e.name) || !is_sidecar(e.name) { return false }
+        if first.len() == 0 { first = e.name.clone() }
+        side.push(move p)
+    }
+    if how == Sweep.Delete { for p in side { quiet_remove(p) } }
+    n += side.len()
+    true
+}
+
+/// Removes the folders a deleted file leaves holding nothing but sidecars, up to the music folder it was
+/// in. gone lists what a Preview would remove.
+pub fn prune(path: str, folders: [str], how: Sweep, dying: [str], mut gone: Vec<str>, mut n: u64, mut first: str) needs { Px, std.sys.Fs } {
+    let dir = path.clone()
+    while true {
+        let cut = dir.rfind("/") ?? 0
+        if cut == 0 { return }
+        dir = dir[..cut].clone()
+        // only inside a music folder, never one itself
+        if !(folders.any { f => under(f, dir) }) { return }
+        // an earlier track's walk went on from here
+        if gone.contains(dir) { return }
+        if !sweep(dir, how, dying, gone, mut n, mut first) { return }
+        if how == Sweep.Preview { gone.push(dir.clone()) } else if Px.rmdir(cs(dir)) < 0 { return }
+    }
+}
+
+fn App.do_delete(mut a: App, d: Doomed) needs { Px, Av, Sql, std.sys.Clock, std.sys.Fs, std.sys.Threads } {
+    // the gapless next may be one of these, and it is opened the moment the track ends
+    a.pl.set_next(.None)
+    let ids: Vec<i64> = []
+    let failed: u64 = 0
+    let why = ""
+    let playing = a.playing_track()
+    for t in d.tracks {
+        let err: i32 = try {
+            let _ = Px.unlink(cs(a.lib.tracks[t].path))?
+            0
+        } catch { std.os.Errno { code } => code }
+        // 2: it is gone already
+        if err != 0 && err != 2 {
+            failed += 1
+            why = text_at(Px.strerror(err))
+            continue
+        }
+        if playing is .Some(p) { if p == t { a.pl.stop() } }
+        ids.push(a.lib.tracks[t].id)
+    }
+    let side: u64 = 0
+    let first = ""
+    let gone: Vec<str> = []
+    for p in a.paths_of(d.tracks) { prune(p, a.folders, .Delete, [], mut gone, mut side, mut first) }
+    let files = plural(ids.len(), "file")
+    if ids.len() > 0 {
+        if db_remove_tracks(a.db, ids) {
+            a.reload()
+        } else {
+            // the files are gone but their rows are not: a scan drops those
+            a.start_scan()
+            a.say("deleted $files but the library could not be updated: rescanning")
+            return
+        }
+    }
+    a.say(if failed > 0 { "deleted $files, $failed not: $why" } else if side > 0 { "deleted $files and ${plural(side, "other")}" } else { "deleted $files" })
+}
+
+// ---- lyrics ----
+
+/// Why a song gets no lyrics, for the header; empty when it does.
+fn lyrics_failure(s: LyState) -> str {
+    match s {
+        .NotFound => "no lyrics found for this song",
+        .Unsynced => "this song's lyrics have no timing",
+        .Instrumental => "instrumental: no lyrics",
+        .NoTags => "no artist tag: lyrics not looked up",
+        .NoCurl => "lyrics need curl",
+        .Failed => "lrclib.net not reached",
+        _ => "",
+    }
+}
+/// The lookup is over: say so in the header when the song gets no lyrics; it plays on as it was.
+pub fn App.lyrics_report(mut a: App) needs { std.sys.Clock } {
+    let m = lyrics_failure(a.ly.state)
+    if m.len() > 0 { a.say(m) }
+}
+
+/// Lyrics follow the track playing: freed the moment it stops being the one, looked up once the Playing
+/// view has shown it, with room for lyrics, for a whole second. So skipping past songs, or a glance at
+/// Playing, sends nothing, and songs heard from the other views aren't sent either.
+pub fn App.lyrics_tick(mut a: App) needs { Px, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if !a.lyrics_on {
+        // turned on again: a fresh second
+        a.ly_seen = -1
+        return
+    }
+    let pt: Option<u64> = if a.pl.status().state == PlayState.Stopped { .None } else { a.playing_track() }
+    let id = if pt is .Some(t) { a.lib.tracks[t].id } else { -1 }
+    let now = now_s()
+    if id != a.ly_seen {
+        a.ly_seen = id
+        a.ly_since = now
+        // a nudge is for the song it was made in
+        a.nudge_id = -1
+        if a.ly.id != id { a.ly.clear() }
+    }
+    // nothing playing, or looked up already
+    if id < 0 || a.ly.id == id { return }
+    // lyrics_room is the last frame's
+    if a.view != V_PLAYING || !a.lyrics_room {
+        a.ly_since = now
+        return
+    }
+    if now - a.ly_since < 1.0 { return }
+    if pt is .Some(t) {
+        let artist = a.lib.names[a.lib.tracks[t].artist].clone()
+        let album = a.lib.names[a.lib.tracks[t].album].clone()
+        a.ly.fetch(id, artist, a.lib.tracks[t].title, album, a.lib.tracks[t].duration)
+        // settled without asking: no artist tag, or no curl
+        if a.ly.state != LyState.Fetching { a.lyrics_report() }
+    }
+}
+
+pub fn App.nudge_of(a: App, id: i64) -> f64 { if id == a.nudge_id { a.nudge } else { 0.0 } }
+pub fn nudge_text(by: f64) -> str { "lyrics ${std.text.fmt_f64_fixed(std.f64.abs(by), 1)} s ${if by > 0.0 { "earlier" } else { "later" }}" }
+
+/// [ and ]: the playing song's lyrics a tenth of a second earlier or later, up to 10 s, for this play of
+/// it: a recording that starts late, or a slow screen.
+fn App.nudge_lyrics(mut a: App, by: f64) needs { std.sys.Clock } {
+    let id = if a.playing_track() is .Some(t) { a.lib.tracks[t].id } else { -1 }
+    if !a.lyrics_on {
+        a.say("lyrics are off: shift-l turns them on") // the header lowercases, so not "L"
+    } else if id < 0 || a.ly.id != id || a.ly.state != LyState.Synced {
+        a.say("no timed lyrics to move")
+    } else {
+        a.nudge = std.f64.clamp(std.f64.round((a.nudge_of(id) + by) * 10.0) / 10.0, -10.0, 10.0)
+        a.nudge_id = id
+        a.say(if std.f64.abs(a.nudge) < 0.05 { "lyrics on their timing" } else { nudge_text(a.nudge) })
+    }
+}
+
+// ---- keys ----
+
+fn App.move_by(mut a: App, delta: i64) {
+    let (l, _) = a.cur_list()
+    a.move_to(a.lists[l].sel + delta)
+}
+fn App.move_to(mut a: App, to: i64) {
+    let (l, n) = a.cur_list()
+    if n == 0 { return }
+    let before = a.lists[l].sel
+    a.lists[l].sel = to
+    a.clamp(l, n)
+    if a.lists[l].sel == before { return }
+    if l == L_ARTIST { a.rewind(L_ARTALB) }
+    if l == L_ARTIST || l == L_ARTALB { a.rewind(L_ARTTRK) }
+    if l == L_ALBUM { a.rewind(L_ALBTRK) }
+}
+
+fn App.change_sort(mut a: App, back: bool) {
+    if a.view == V_ARTISTS {
+        a.artist_sort = (a.artist_sort + if back { 3u64 } else { 1u64 }) % 4
+        a.rewind(L_ARTIST)
+        a.rewind(L_ARTALB)
+        a.rewind(L_ARTTRK)
+    } else if a.view == V_ALBUMS {
+        a.sort_mode = (a.sort_mode + if back { 5u64 } else { 1u64 }) % 6
+        a.rewind(L_ALBUM)
+        a.rewind(L_ALBTRK)
+    }
+    a.sort_lists()
+}
+
+pub fn App.handle(mut a: App, k: i32) needs { Px, Av, Sql, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Threads } {
+    if k == K_IGNORE { return }
+    // ctrl-l, over any box
+    if k == 12 {
+        a.scr.invalidate()
+        return
+    }
+    let del = std.mem.replace(mut a.del, .None)
+    if move del is .Some(d) {
+        if k == 'y' || k == 'Y' { a.do_delete(d) }
+        return
+    }
+    if a.show_folders {
+        a.folder_key(k)
+        return
+    }
+    if a.searching {
+        a.search_key(k)
+        return
+    }
+    if a.show_help {
+        a.show_help = false
+        if k == 'q' || k == K_ESC || k == '?' { return }
+    }
+    let (l, n) = a.cur_list()
+    let page = if a.lists[l].h > 1 { a.lists[l].h - 1 } else { 10 }
+    match k {
+        'q' | 3 => a.quit = true,
+        'j' | K_DOWN => a.move_by(1),
+        'k' | K_UP => a.move_by(-1),
+        'g' | K_HOME => a.move_to(0),
+        'G' | K_END => a.move_to(n.to_i64() - 1),
+        K_PGDN | 4 => a.move_by(page),
+        K_PGUP | 21 => a.move_by(-page),
+        'h' | K_LEFT => if a.focus[a.view] > 0 { a.focus[a.view] -= 1 },
+        'l' | K_RIGHT => if a.focus[a.view] + a.view < 2 { a.focus[a.view] += 1 },
+        K_ENTER => a.activate(false),
+        'a' => a.activate(true),
+        ' ' => a.pl.toggle(),
+        'n' => if a.following() is .Some(i) { a.play_at(i) },
+        'p' => a.prev_track(),
+        'x' => a.pl.stop(),
+        'r' => a.loop_mode = (a.loop_mode + 1) % 3,
+        '[' => a.nudge_lyrics(0.1),
+        ']' => a.nudge_lyrics(-0.1),
+        'L' => {
+            a.lyrics_on = !a.lyrics_on
+            if !a.lyrics_on { a.ly.clear() }
+            // short, so it fits next to the tabs: the header leaves out a message too long for it
+            a.say(if a.lyrics_on { "lyrics on: looked up on lrclib.net" } else { "lyrics off" })
+        }
+        ',' => a.pl.seek(-10.0),
+        '.' => a.pl.seek(10.0),
+        '-' | '_' => a.pl.volume(-1),
+        '+' | '=' => a.pl.volume(1),
+        'v' => {
+            a.rg_mode = (a.rg_mode + 1) % 3
+            if a.playing_track() is .Some(t) {
+                let c = a.cue(t)
+                a.pl.set_gain(c.path, c.gain)
+            }
+            a.say("loudness: ${RGS[a.rg_mode]}${if a.rg_mode == RG_OFF { " (peaks still kept under full scale)" } else { " gain" }}")
+        }
+        '1' => a.view = V_ARTISTS,
+        '2' => a.view = V_ALBUMS,
+        '3' => {
+            a.view = V_PLAYING
+            if a.qpos is .Some(q) { a.lists[L_QUEUE].sel = q.to_i64() }
+        }
+        K_TAB => a.view = (a.view + 1) % 3,
+        K_BTAB => a.view = (a.view + 2) % 3,
+        's' => a.change_sort(false),
+        'S' => a.change_sort(true),
+        '/' => {
+            a.searching = true
+            a.query.clear()
+            a.search_update()
+        }
+        'm' => a.menu_spawn(),
+        'u' => a.start_scan(),
+        'f' => {
+            a.show_folders = true
+            a.folder_err = ""
+        }
+        'D' => a.ask_delete(),
+        '?' => a.show_help = true,
+        _ => {}
+    }
+}

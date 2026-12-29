@@ -1,0 +1,332 @@
+/// Audio files through ffmpeg: their tags, and their samples as interleaved floats, mono or stereo.
+namespace tunes
+
+const NOPTS: i64 = std.i64.MIN
+const TIME_BASE: f64 = 1000000.0
+const WARNLESS: i32 = -8 // AV_LOG_QUIET
+
+/// Whether the ffmpeg running is the one whose struct layouts offsets.blood has.
+pub fn ffmpeg_ok() -> bool needs { Av } {
+    Av.log_level(WARNLESS)
+    (Av.format_version() >> 16).to_i32() == tunes.off.AVFORMAT_MAJOR && (Av.codec_version() >> 16).to_i32() == tunes.off.AVCODEC_MAJOR
+}
+
+pub fn stream_at(fc: u64, i: u64) -> u64 needs { Px } { get_ptr(get_ptr(fc + tunes.off.FC_STREAMS) + i * 8) }
+pub fn stream_count(fc: u64) -> u64 needs { Px } { get_i32(fc + tunes.off.FC_NB_STREAMS).to_u32().to_u64() }
+
+/// The file open for its audio, 0 when it can't be. A cover in it is not wanted: let go of it (the
+/// demuxer would hold it, megabytes, all through playback) and keep avformat_find_stream_info from
+/// decoding it at full size.
+fn open_media(path: str) -> u64 needs { Px, Av } {
+    let fc: u64 = 0
+    if Av.open_input(mut fc, cs(path), 0, 0) < 0 { return 0 }
+    for i in 0..stream_count(fc) {
+        let st = stream_at(fc, i)
+        if (get_i32(st + tunes.off.ST_DISPOSITION) & tunes.off.DISPOSITION_ATTACHED_PIC) != 0 {
+            Av.packet_unref(st + tunes.off.ST_ATTACHED_PIC)
+            let par = get_ptr(st + tunes.off.ST_CODECPAR)
+            set_i32(par + tunes.off.PAR_CODEC_TYPE, tunes.off.MEDIA_DATA)
+            set_i32(par + tunes.off.PAR_CODEC_ID, tunes.off.CODEC_NONE)
+        }
+    }
+    fc
+}
+
+fn best_audio(fc: u64) -> i32 needs { Av } { Av.best_stream(fc, tunes.off.MEDIA_AUDIO, -1, -1, 0, 0) }
+
+/// The first of keys the file or its stream has, not empty.
+fn tag(fc: u64, si: i32, keys: [str]) -> Option<str> needs { Px, Av } {
+    for k in keys {
+        let e = Av.dict_get(get_ptr(fc + tunes.off.FC_METADATA), cs(k), 0, 0)
+        if e == 0 { e = Av.dict_get(get_ptr(stream_at(fc, si.to_u64()) + tunes.off.ST_METADATA), cs(k), 0, 0) }
+        if e != 0 {
+            let v = text_at(get_ptr(e + tunes.off.DE_VALUE))
+            if v.len() > 0 { return .Some(v) }
+        }
+    }
+    .None
+}
+
+/// atoi: the number s starts with, 0 without one.
+pub fn leading_int(s: str) -> i32 {
+    let b: [u8] = s
+    let i = std.text.skip_bytes(s, 0) { c => std.text.is_ascii_space(c) }
+    let neg = i < b.len() && b[i] == '-'
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    let v: i64 = 0
+    while i < b.len() && std.text.is_ascii_digit(b[i]) && v < 1000000000 {
+        v = v * 10 + (b[i] - '0').to_i64()
+        i += 1
+    }
+    let n = std.num.min(v, 2147483647).to_i32()
+    if neg { -n } else { n }
+}
+
+/// strtod: the finite number s starts with.
+fn leading_float(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let from = std.text.skip_bytes(s, 0) { c => std.text.is_ascii_space(c) }
+    let i = from
+    if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+    while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    if i < b.len() && b[i] == '.' {
+        i += 1
+        while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+    }
+    if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+        let j = i + 1
+        if j < b.len() && (b[j] == '-' || b[j] == '+') { j += 1 }
+        if j < b.len() && std.text.is_ascii_digit(b[j]) {
+            i = j
+            while i < b.len() && std.text.is_ascii_digit(b[i]) { i += 1 }
+        }
+    }
+    if from < b.len() && b[from] == '+' { from += 1 }
+    let n = b[from..i].to_vec()
+    // the parser wants digits on both sides of the point
+    if n.len() > 0 && n[n.len() - 1] == '.' { let _ = n.pop() ?? 0 }
+    let text = std.text.from_utf8_lossy(n).replace("-.", "-0.")
+    let v = std.num.parse_f64(if text.starts_with(".") { "0$text" } else { text }) catch { std.Malformed { .. } => return .None }
+    if std.f64.is_finite(v) { .Some(v) } else { .None }
+}
+
+/// The first four digits in a row where the first digit is.
+fn year_of(s: str) -> i32 {
+    let b: [u8] = s
+    let i = std.text.skip_bytes(s, 0) { c => !std.text.is_ascii_digit(c) }
+    if i + 4 > b.len() { return 0 }
+    let v: i32 = 0
+    for k in i..i + 4 {
+        if !std.text.is_ascii_digit(b[k]) { return 0 }
+        v = v * 10 + (b[k] - '0').to_i32()
+    }
+    v
+}
+
+pub fn base_name(path: str) -> str {
+    let i = path.rfind("/") catch { std.NotFound => return path.clone() }
+    path[i + 1..].clone()
+}
+fn stem(path: str) -> str {
+    let b = base_name(path)
+    let i = b.rfind(".") ?? 0
+    if i == 0 { b } else { b[..i].clone() }
+}
+
+pub struct Tags {
+    title: str,
+    artist: Option<str>,
+    album: Option<str>,
+    albumartist: Option<str>,
+    track: i32,
+    disc: i32,
+    year: i32,
+    duration: f64,
+}
+
+fn rational(at: u64) -> f64 needs { Px } { get_i32(at).to_f64() / get_i32(at + 4).to_f64() }
+
+fn duration_of(fc: u64) -> Option<f64> needs { Px } {
+    let d = get_i64(fc + tunes.off.FC_DURATION)
+    if d != NOPTS && d > 0 { .Some(d.to_f64() / TIME_BASE) } else { .None }
+}
+
+pub fn read_tags(path: str) -> Option<Tags> needs { Px, Av } {
+    let fc = open_media(path)
+    if fc == 0 { return .None }
+    defer Av.close_input(mut fc)
+    let _ = Av.find_stream_info(fc, 0)
+    let si = best_audio(fc)
+    if si < 0 { return .None }
+    let dur = duration_of(fc) ?? {
+        let st = stream_at(fc, si.to_u64())
+        let d = get_i64(st + tunes.off.ST_DURATION)
+        if d != NOPTS { d.to_f64() * rational(st + tunes.off.ST_TIME_BASE) } else { 0.0 }
+    }
+    .Some(Tags {
+        title: tag(fc, si, ["title"]) ?? stem(path),
+        artist: tag(fc, si, ["artist", "author"]),
+        album: tag(fc, si, ["album"]),
+        albumartist: tag(fc, si, ["album_artist", "albumartist", "album artist"]),
+        track: leading_int(tag(fc, si, ["track", "tracknumber"]) ?? ""),
+        disc: leading_int(tag(fc, si, ["disc", "discnumber"]) ?? ""),
+        year: year_of(tag(fc, si, ["date", "year", "originaldate", "TDRC", "TYER"]) ?? ""),
+        duration: dur,
+    })
+}
+
+/// A file being decoded. Every field from C is 0 until it is made, and Audio.close frees what was.
+pub struct Audio {
+    fc: u64 = 0,
+    cc: u64 = 0,
+    swr: u64 = 0,
+    pkt: u64 = 0,
+    fr: u64 = 0,
+    st: u64 = 0,
+    si: i32 = 0,
+    /// the channel layouts, AVChannelLayout each: what the decoder gives, and what is wanted
+    inl: [u64; 3] = [0; 3],
+    outl: [u64; 3] = [0; 3],
+    infmt: i32 = 0,
+    inrate: i32 = 0,
+    rate: i32 = 0,
+    ch: i32 = 0,
+    /// swresample's output, in C memory, and how many frames it holds
+    buf: u64 = 0,
+    cap: i32 = 0,
+    draining: bool = false,
+    /// seconds into the file, after the frame last given
+    t: f64 = 0.0,
+    out: Vec<f32> = [],
+}
+
+pub enum Got { Frames, More, End, Broken }
+
+/// A layout as set, an unspecified channel order taken as the default for that many channels.
+fn layout_of(mut l: [u64; 3], src: u64) needs { Px, Av } {
+    Av.layout_uninit(mut l)
+    if get_i32(src + tunes.off.CHL_ORDER) == 0 {
+        Av.layout_default(mut l, get_i32(src + tunes.off.CHL_NB))
+    } else {
+        let _ = Av.layout_copy(mut l, src)
+    }
+}
+
+fn Audio.set_up(mut a: Audio) -> bool needs { Av } {
+    a.inrate > 0 && a.rate > 0
+        && Av.swr_setup(mut a.swr, a.outl, tunes.off.FMT_FLT, a.rate, a.inl, a.infmt, a.inrate, 0, 0) >= 0
+        && Av.swr_init(a.swr) >= 0
+}
+
+/// Opens path into a; what went wrong, or nothing. Close a either way.
+pub fn Audio.open(mut a: Audio, path: str) -> Option<str> needs { Px, Av } {
+    a.pkt = Av.packet_alloc()
+    a.fr = Av.frame_alloc()
+    a.fc = open_media(path)
+    if a.fc == 0 { return .Some("cannot open file") }
+    if Av.find_stream_info(a.fc, 0) < 0 { return .Some("no audio stream") }
+    a.si = best_audio(a.fc)
+    if a.si < 0 { return .Some("no audio stream") }
+    a.st = stream_at(a.fc, a.si.to_u64())
+    let par = get_ptr(a.st + tunes.off.ST_CODECPAR)
+    let codec = Av.find_decoder(get_i32(par + tunes.off.PAR_CODEC_ID))
+    if codec == 0 { return .Some("no decoder for this format") }
+    a.cc = Av.alloc_context(codec)
+    if a.cc == 0 || Av.params_to_context(a.cc, par) < 0 || Av.open_codec(a.cc, codec, 0) < 0 {
+        return .Some("cannot open decoder")
+    }
+    layout_of(mut a.inl, a.cc + tunes.off.CC_CH_LAYOUT)
+    a.rate = get_i32(a.cc + tunes.off.CC_SAMPLE_RATE)
+    a.inrate = a.rate
+    a.infmt = get_i32(a.cc + tunes.off.CC_SAMPLE_FMT)
+    a.ch = if (a.inl[0] >> 32) == 1 { 1 } else { 2 }
+    Av.layout_default(mut a.outl, a.ch)
+    if !a.set_up() { return .Some("cannot set up audio conversion") }
+    for i in 0..stream_count(a.fc) {
+        if i != a.si.to_u64() { set_i32(stream_at(a.fc, i) + tunes.off.ST_DISCARD, tunes.off.DISCARD_ALL) }
+    }
+    .None
+}
+
+pub fn Audio.close(mut a: Audio) needs { Av } {
+    Av.freep(mut a.buf)
+    Av.layout_uninit(mut a.inl)
+    Av.layout_uninit(mut a.outl)
+    Av.swr_free(mut a.swr)
+    Av.free_context(mut a.cc)
+    Av.close_input(mut a.fc)
+    Av.frame_free(mut a.fr)
+    Av.packet_free(mut a.pkt)
+}
+
+/// "flac 24/96"
+pub fn Audio.describe(a: Audio) -> str needs { Px, Av } {
+    let id = get_i32(get_ptr(a.st + tunes.off.ST_CODECPAR) + tunes.off.PAR_CODEC_ID)
+    let name = text_at(Av.codec_name(id))
+    let bits = get_i32(a.cc + tunes.off.CC_BITS_RAW)
+    if name.starts_with("pcm_") {
+        if bits == 0 { bits = Av.bits_per_sample(id) }
+        name = "pcm"
+    }
+    if bits != 0 { "$name $bits/${khz(a.rate)}" } else { "$name ${khz(a.rate)}" }
+}
+/// 44100 as 44.1, 96000 as 96
+pub fn khz(rate: i32) -> str {
+    let s = ""
+    std.text.push_f64_trimmed(mut s, rate.to_f64() / 1000.0, 3)
+    s
+}
+
+/// Goes to t seconds; whether it could.
+pub fn Audio.seek(mut a: Audio, t: f64) -> bool needs { Av } {
+    if Av.seek_frame(a.fc, -1, (t * TIME_BASE).to_i64(), tunes.off.SEEK_BACKWARD) < 0 { return false }
+    Av.flush(a.cc)
+    let _ = Av.swr_init(a.swr)
+    a.t = t
+    a.draining = false
+    true
+}
+
+/// Gives the decoder one more packet, or tells it there are no more.
+pub fn Audio.feed(mut a: Audio) needs { Px, Av } {
+    if a.draining { return }
+    if Av.read_frame(a.fc, a.pkt) < 0 {
+        a.draining = true
+        let _ = Av.send_packet(a.cc, 0)
+    } else {
+        if get_i32(a.pkt + tunes.off.PKT_STREAM) == a.si { let _ = Av.send_packet(a.cc, a.pkt) }
+        Av.packet_unref(a.pkt)
+    }
+}
+
+/// Converts n frames at src (none and 0 to get what swresample still holds) into a.out.
+fn Audio.convert(mut a: Audio, src: u64, n: i32) needs { Px, Av } {
+    let need = std.num.max(Av.swr_out_samples(a.swr, n), 4096)
+    if need > a.cap {
+        Av.freep(mut a.buf)
+        a.cap = 0
+        if Av.samples_alloc(mut a.buf, 0, a.ch, need + 4096, tunes.off.FMT_FLT, 0) < 0 {
+            a.out.clear()
+            return
+        }
+        a.cap = need + 4096
+    }
+    let got = std.num.max(Av.swr_convert(a.swr, [a.buf], a.cap, src, n), 0)
+    let len = (got * a.ch).to_u64()
+    if a.out.len() != len { a.out = Vec.filled<f32>(len, 0.0) }
+    if len > 0 { let _ = Px.load_f32s(mut a.out, a.buf, size(len * 4)) }
+}
+
+/// The next decoded samples, into a.out; .More when the decoder wants feeding first.
+pub fn Audio.next(mut a: Audio) -> Got needs { Px, Av } {
+    let r = Av.receive_frame(a.cc, a.fr)
+    if r == tunes.off.ERR_EOF {
+        // what the resampler still holds, then the end
+        a.convert(0, 0)
+        return if a.out.len() > 0 { .Frames } else { .End }
+    }
+    if r < 0 { return .More }
+    defer Av.frame_unref(a.fr)
+    // a stream can change format, layout or rate midway, and swr reads the frame as it was set up for,
+    // so it is set up again; the output stays as the sound server was opened with
+    let l: [u64; 3] = [0; 3]
+    layout_of(mut l, a.fr + tunes.off.FR_CH_LAYOUT)
+    let fmt = get_i32(a.fr + tunes.off.FR_FORMAT)
+    let rate = get_i32(a.fr + tunes.off.FR_SAMPLE_RATE)
+    if fmt != a.infmt || rate != a.inrate || Av.layout_compare(l, a.inl) != 0 {
+        layout_of(mut a.inl, a.fr + tunes.off.FR_CH_LAYOUT)
+        a.infmt = fmt
+        a.inrate = rate
+        if !a.set_up() {
+            Av.layout_uninit(mut l)
+            return .Broken
+        }
+    }
+    Av.layout_uninit(mut l)
+    let n = get_i32(a.fr + tunes.off.FR_NB_SAMPLES)
+    a.convert(get_ptr(a.fr + tunes.off.FR_EXTENDED_DATA), n)
+    let ts = get_i64(a.fr + tunes.off.FR_BEST_TS)
+    if ts != NOPTS { a.t = ts.to_f64() * rational(a.st + tunes.off.ST_TIME_BASE) }
+    a.t += n.to_f64() / a.inrate.to_f64()
+    .Frames
+}

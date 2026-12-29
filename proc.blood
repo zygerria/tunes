@@ -1,0 +1,148 @@
+/// Child processes, by posix_spawn. They start with no signal blocked and SIGPIPE as it was, though
+/// tunes blocks the signals it watches and ignores SIGPIPE, and inherit no descriptor but 0, 1 and 2.
+namespace tunes
+
+const O_WRONLY: i32 = 1
+const O_RDWR: i32 = 2
+const O_CLOEXEC: i32 = 0x80000
+const O_NONBLOCK: i32 = 0x800
+const SPAWN_SETPGROUP: i16 = 2
+const SPAWN_SETSIGDEF: i16 = 4
+const SPAWN_SETSIGMASK: i16 = 8
+pub const SIGPIPE: i32 = 13
+pub const SIGKILL: i32 = 9
+pub const SIGTERM: i32 = 15
+
+/// What a child gets as 0, 1 or 2.
+@derive(Copy)
+pub enum Std { Keep, Null, Fd(i32) }
+
+pub struct Child {
+    argv: Vec<str>,
+    /// the program, when it isn't argv's first
+    exe: str = "",
+    fds: [Std; 3] = [.Null, .Null, .Null],
+    /// "NAME=value" for it, whatever the environment says, or only where it doesn't say
+    set: Vec<str> = [],
+    fill: Vec<str> = [],
+    /// "NAME=" left out
+    unset: Vec<str> = [],
+    /// a process group of its own, so that killing the group ends what it started too
+    group: bool = false,
+}
+
+/// list as a C array of C strings, to be freed by free_strings.
+pub fn c_strings(list: [str]) -> Vec<u64> needs { Px } {
+    let out = [Px.strdup(cs(s)) for s in list]
+    out.push(0)
+    out
+}
+pub fn free_strings(v: [u64]) needs { Px } {
+    for p in v { if p != 0 { Px.free(p) } }
+}
+
+fn var_name(entry: [u8]) -> [u8] { entry[0..entry.find_byte(0, entry.len(), '=')] }
+fn names_it(list: [str], entry: [u8]) -> bool {
+    for s in list { if std.bytes.cmp(var_name(s), var_name(entry)) is .Equal { return true } }
+    false
+}
+
+/// The environment for it, starting from the one tunes was given.
+fn Child.env(c: Child) -> Vec<u64> needs { Px, std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/self/environ") ?? []
+    let out: Vec<u64> = []
+    let at: u64 = 0
+    let filled: Vec<str> = []
+    while at < raw.len() {
+        let end = raw.view_of().find_byte(at, raw.len(), 0)
+        let entry = raw[at..end].to_vec()
+        for f in c.fill { if names_it([f.clone()], entry) { filled.push(f.clone()) } }
+        if !names_it(c.set, entry) && !names_it(c.unset, entry) {
+            entry.push(0)
+            out.push(Px.strdup(entry))
+        }
+        at = end + 1
+    }
+    for s in c.set { out.push(Px.strdup(cs(s))) }
+    for f in c.fill { if !filled.contains(f) { out.push(Px.strdup(cs(f))) } }
+    out.push(0)
+    out
+}
+
+/// Its process id, or .None when it couldn't be started.
+pub fn Child.spawn(c: Child) -> Option<i32> needs { Px, std.sys.Fs } {
+    let fa: [u64; 64] = [0; 64]
+    let at: [u64; 64] = [0; 64]
+    let none: [u64; 16] = [0; 16]
+    let pipe: [u64; 16] = [0; 16]
+    pipe[0] = 1u64 << 12 // SIGPIPE
+    let _ = Px.fa_init(mut fa)
+    let _ = Px.at_init(mut at)
+    for i in 0u64..3 {
+        let _ = match c.fds[i] {
+            .Keep => 0,
+            .Null => Px.fa_open(mut fa, i.to_i32(), b"/dev/null\0", O_RDWR, 0),
+            .Fd(n) => Px.fa_dup2(mut fa, n, i.to_i32()),
+        }
+    }
+    let _ = Px.at_flags(mut at, SPAWN_SETSIGDEF | SPAWN_SETSIGMASK | if c.group { SPAWN_SETPGROUP } else { 0i16 })
+    let _ = Px.at_pgroup(mut at, 0)
+    let _ = Px.at_sigmask(mut at, none)
+    let _ = Px.at_sigdefault(mut at, pipe)
+    let argv = c_strings(c.argv)
+    let env = c.env()
+    let exe = Px.strdup(cs(if c.exe.len() > 0 { c.exe } else { c.argv[0] }))
+    let pid: i32 = 0
+    let err = Px.spawnp(mut pid, exe, fa, at, argv, env)
+    Px.free(exe)
+    let _ = Px.fa_destroy(mut fa)
+    let _ = Px.at_destroy(mut at)
+    free_strings(argv)
+    free_strings(env)
+    if err == 0 { .Some(pid) } else { .None }
+}
+
+/// A pipe's two ends, to read from and to write to, neither passed on to children.
+pub fn pipe() -> Option<(i32, i32)> needs { Px } {
+    let p: [i32; 2] = [0; 2]
+    if Px.pipe2(mut p, O_CLOEXEC) < 0 { .None } else { .Some((p[0], p[1])) }
+}
+
+pub fn close_fd(fd: i32) needs { Px } { let _ = Px.close(fd) }
+
+/// Waits for it to end; its exit status, -1 when a signal ended it.
+pub fn reap(pid: i32) -> i32 needs { Px } {
+    let st: i32 = 0
+    if Px.waitpid(pid, mut st, 0) == pid && (st & 127) == 0 { (st >> 8) & 255 } else { -1 }
+}
+/// Whether it has ended, without waiting.
+pub fn ended(pid: i32) -> bool needs { Px } {
+    let st: i32 = 0
+    Px.waitpid(pid, mut st, 1) != 0
+}
+
+/// Everything from fd until its end, or until max bytes.
+pub fn read_to_end(fd: i32, max: u64) -> Vec<u8> needs { Px } {
+    let out: Vec<u8> = []
+    while out.len() < max {
+        let .Some(b) = read_fd(fd, std.num.min(65536, max - out.len())) else { break }
+        if b.len() == 0 { break }
+        out.push_bytes(b)
+    }
+    out
+}
+
+/// Runs it to its end: what it wrote to its stdout, up to max bytes, and its exit status.
+pub fn Child.output(move c: Child, max: u64) -> Option<(Vec<u8>, i32)> needs { Px, std.sys.Fs } {
+    let (r, w) = pipe()?
+    c.fds[1] = .Fd(w)
+    let pid = c.spawn()
+    close_fd(w)
+    let .Some(id) = pid else {
+        close_fd(r)
+        return .None
+    }
+    let out = read_to_end(r, max)
+    close_fd(r)
+    .Some((out, reap(id)))
+}

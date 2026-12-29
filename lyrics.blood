@@ -1,0 +1,775 @@
+/// Synced lyrics for the track playing, from lrclib.net, fetched by the curl program.
+///
+/// Privacy: nothing happens until the user turns lyrics on (L). Then only the track playing is looked
+/// up, and only its artist, title, album and length are sent; a track without an artist tag is never
+/// sent, so untagged recordings stay home. When that exact lookup finds no timed lyrics, one search by
+/// the same artist and title follows (nothing new is sent). The query reaches curl on its stdin, not in
+/// its arguments, which every user on the machine can read in ps. https only, no redirects followed, no
+/// ~/.curlrc. Nothing is written to disk: the lyrics live in memory while their track plays; curl
+/// doesn't get SSLKEYLOGFILE, which would have it write TLS keys. Proxies come from curl's own variables
+/// (ALL_PROXY, https_proxy).
+///
+/// Timing: LRCLIB's Lyricsfile (YAML) gives each word's start for many songs; otherwise its LRC text
+/// times whole lines (or words, when it has <mm:ss.xx> stamps).
+///
+/// The response is untrusted: its size is capped, and the text keeps no control characters or broken
+/// UTF-8, so it can't reach the terminal as escapes.
+namespace tunes
+
+const MAX_RESP: u64 = 4194304 // a search answers with up to 20 versions, lyrics twice in each: 446 KB seen
+const MAX_FIELD: u64 = 512 // bytes of an artist, title or album sent
+const MAX_LINES: u64 = 4096
+const MAX_WORDS: u64 = 65536
+const MAX_LINE_WORDS: u64 = 1024
+const MAX_RESULTS: u64 = 50 // search results looked at (LRCLIB gives 20)
+const LY_MAXTEXT: u64 = 1024 // bytes kept of one lyric line
+const MAX_SCALAR: u64 = 4096 // bytes kept of one YAML value
+const DUR_SLACK: f64 = 3.0 // s a search result may be longer or shorter: more is another version
+
+@derive(Copy, Eq)
+pub enum LyState { Idle, Fetching, Searching, Synced, NotFound, Unsynced, Instrumental, NoTags, NoCurl, Failed }
+
+/// A line starting at ms, whose text is texts[text] and whose timed words are nw words from w0; nw is 0
+/// for line timing only.
+@derive(Copy)
+pub struct LyLine { ms: i64, text: u64, w0: u64 = 0, nw: u64 = 0 }
+/// A word starting at ms: len bytes from off in its line's text, with the spaces after it.
+@derive(Copy)
+pub struct LyWord { ms: i64, off: u64, len: u64 }
+
+pub struct Song {
+    texts: Vec<str> = [],
+    lines: Vec<LyLine> = [],
+    words: Vec<LyWord> = [],
+    /// seconds per character the song is sung at, for the fill
+    pace: f64 = 0.08,
+}
+
+pub struct Lyrics {
+    /// the track the state is about, -1 for none
+    id: i64 = -1,
+    state: LyState = .Idle,
+    /// what the exact lookup found, once the search that follows an empty one runs
+    got: Option<LyState> = .None,
+    pid: i32 = -1,
+    fd: i32 = -1,
+    resp: Vec<u8> = [],
+    /// the search's query, kept until the exact lookup has answered
+    search: str = "",
+    /// the track's length, to choose among search results
+    want: f64 = 0.0,
+    song: Song = Song {},
+}
+
+// ---- the text ----
+
+/// s with \n between lines and no other control characters.
+fn clean(s: str) -> str {
+    let o = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        at += d.len
+        let c: u32 = d.c
+        if c == 0x2028 || c == 0x2029 { c = 10 }
+        if c == 9 { c = 32 }
+        if (c < 0x20 && c != 10) || (c >= 0x7f && c < 0xa0) { continue }
+        o.push_scalar(c)
+    }
+    o
+}
+
+fn is_cont(b: u8) -> bool { (b & 0xc0) == 0x80 }
+
+pub fn nchars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if !is_cont(b) { n += 1 } }
+    n
+}
+
+fn median_pace(mut r: Vec<f64>, lo: f64, hi: f64, quartile: bool) -> f64 {
+    if r.len() == 0 { return 0.08 }
+    r.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    std.f64.clamp(r[if quartile { r.len() / 4 } else { r.len() / 2 }], lo, hi)
+}
+
+/// How fast the song is sung, seconds per character, for the fill: no end times are given, so a word or
+/// line lights at this pace instead of stretching over the pause after it. Words: the median time from
+/// one word's start to the next per character, in 0.04-0.12. Lines: the lower quartile of the time
+/// between lines per character (many gaps hold a pause too), in 0.04-0.10.
+fn Song.find_pace(s: Song) -> f64 {
+    let r: Vec<f64> = []
+    for i in 0..s.lines.len() {
+        let l = s.lines[i]
+        let text: [u8] = s.texts[l.text]
+        if s.words.len() > 0 {
+            for j in l.w0 + 1..std.num.max(l.w0 + l.nw, l.w0 + 1) {
+                let w = s.words[j - 1]
+                let c = nchars(text[w.off..w.off + w.len])
+                if c > 0 && s.words[j].ms > w.ms { r.push((s.words[j].ms - w.ms).to_f64() / 1000.0 / c.to_f64()) }
+            }
+        } else if i + 1 < s.lines.len() {
+            let c = nchars(text)
+            if c > 0 { r.push(std.num.min(s.lines[i + 1].ms - l.ms, 10000).to_f64() / 1000.0 / c.to_f64()) }
+        }
+    }
+    if s.words.len() > 0 { median_pace(mut r, 0.04, 0.12, false) } else { median_pace(mut r, 0.04, 0.10, true) }
+}
+
+fn Song.push_line(mut s: Song, l: LyLine) { if s.lines.len() < MAX_LINES { s.lines.push(l) } }
+
+/// A line starting at ms: its text t (cut to LY_MAXTEXT, spaces trimmed off both ends) and the words in
+/// it, with offsets into t. Where its text went, for lines sharing it.
+fn Song.add_line(mut s: Song, ms: i64, t: str, words: [LyWord]) -> u64 {
+    let at = s.texts.len()
+    // full: nothing kept that no line shows
+    if s.lines.len() >= MAX_LINES { return at }
+    let b: [u8] = t
+    let lead: u64 = 0
+    while lead < b.len() && b[lead] == ' ' { lead += 1 }
+    let end = b.len()
+    if end - lead > LY_MAXTEXT {
+        end = lead + LY_MAXTEXT
+        while end > lead && is_cont(b[end]) { end -= 1 }
+    }
+    while end > lead && b[end - 1] == ' ' { end -= 1 }
+    s.texts.push(t[lead..end].clone())
+    let w0 = s.words.len()
+    let kept: u64 = 0
+    for w in words {
+        if w0 + kept >= MAX_WORDS || kept >= MAX_LINE_WORDS { break }
+        let from = std.num.max(w.off, lead)
+        let to = std.num.min(w.off + w.len, end)
+        // only spaces, or cut off
+        if to <= from { continue }
+        s.words.push(LyWord { ms: w.ms, off: from - lead, len: to - from })
+        kept += 1
+    }
+    if kept > 0 {
+        // text before the first timed word is sung with it
+        s.words[w0].len += s.words[w0].off
+        s.words[w0].off = 0
+    }
+    s.push_line(LyLine { ms, text: at, w0, nw: kept })
+    at
+}
+
+/// The song put together: its times moved by offset (ms, + earlier), in order.
+fn Song.finish(mut s: Song, offset: i64) {
+    for l in mut s.lines { l.ms = std.num.max(l.ms - offset, 0) }
+    for w in mut s.words { w.ms = std.num.max(w.ms - offset, 0) }
+    s.lines.sort_by { a, b => a.ms.cmp(b.ms).then(a.text.cmp(b.text)) }
+    s.pace = s.find_pace()
+}
+
+// ---- LRC ----
+
+/// An LRC time stamp at `at`: [mm:ss], [mm:ss.x], [mm:ss.xx], [mm:ss.xxx] or [mm:ss:xx] (with < > for
+/// word stamps): its ms, and where it ends.
+fn stamp(b: [u8], from: u64, open: u8, close: u8) -> Option<(i64, u64)> {
+    let at = from
+    if at >= b.len() || b[at] != open { return .None }
+    at += 1
+    let m: i64 = 0
+    let s: i64 = 0
+    let nd: u64 = 0
+    while at < b.len() && std.text.is_ascii_digit(b[at]) && nd < 4 {
+        m = m * 10 + (b[at] - '0').to_i64()
+        at += 1
+        nd += 1
+    }
+    if nd == 0 || at >= b.len() || b[at] != ':' { return .None }
+    at += 1
+    nd = 0
+    while at < b.len() && std.text.is_ascii_digit(b[at]) && nd < 2 {
+        s = s * 10 + (b[at] - '0').to_i64()
+        at += 1
+        nd += 1
+    }
+    if nd == 0 || s > 59 { return .None }
+    let frac: i64 = 0
+    if at < b.len() && (b[at] == '.' || b[at] == ':') {
+        at += 1
+        let unit: i64 = 100
+        while at < b.len() && std.text.is_ascii_digit(b[at]) {
+            frac += (b[at] - '0').to_i64() * unit
+            unit = unit / 10
+            at += 1
+        }
+    }
+    if at >= b.len() || b[at] != close { return .None }
+    .Some(((m * 60 + s) * 1000 + frac, at + 1))
+}
+
+/// syncedLyrics: [mm:ss.xx]text, with <mm:ss.xx> before words when they are timed too.
+pub fn parse_lrc(src: str) -> Song {
+    let song = Song {}
+    let offset: i64 = 0
+    for line in clean(src).split("\n") {
+        let b: [u8] = line
+        let at: u64 = 0
+        let ms: Vec<i64> = []
+        while ms.len() < 16 {
+            let .Some(s) = stamp(b, at, '[', ']') else { break }
+            ms.push(s.0)
+            at = s.1
+        }
+        if ms.len() == 0 {
+            if b.len() > 9 && std.bytes.eq_ignore_ascii_case(b, 0, 8, "[offset:") {
+                // ms; + shows the lyrics sooner
+                offset = leading_int(line[8..]).to_i64()
+                if offset < -600000 || offset > 600000 { offset = 0 }
+            }
+            continue
+        }
+        let t = ""
+        let words: Vec<LyWord> = []
+        while at < b.len() {
+            if stamp(b, at, '<', '>') is .Some(s) {
+                // a word starts
+                if words.len() < MAX_LINE_WORDS { words.push(LyWord { ms: s.0, off: t.len(), len: 0 }) }
+                at = s.1
+                continue
+            }
+            let n: u64 = 1
+            while at + n < b.len() && is_cont(b[at + n]) { n += 1 }
+            if t.len() + n > MAX_SCALAR { break }
+            t.push(line[at..at + n])
+            if words.len() > 0 {
+                let last = words.len() - 1
+                words[last].len = t.len() - words[last].off
+            }
+            at += n
+        }
+        // the words' times are for one place in the song: lines that repeat it get none
+        let text = song.add_line(ms[0], t, words)
+        for i in 1..ms.len() { if text < song.texts.len() { song.push_line(LyLine { ms: ms[i], text }) } }
+    }
+    song.finish(offset)
+    song
+}
+
+// ---- LRCLIB's Lyricsfile: YAML, of which only this shape is read ----
+//   lines:
+//   - text: Yung Exclusive      a line: "- " in column 0, its keys in column 2
+//     start_ms: 930
+//     end_ms: 1824
+//     words:
+//     - text: 'Yung '           a word: "- " deeper, its keys 2 further in
+//       start_ms: 930
+// Other keys (version, metadata, the plain: |- block, end_ms) are passed over, as is anything nested
+// deeper than this. Values are plain, 'single' ('' is '), "double" (\ escapes) or |/> blocks, and may go
+// on over lines indented deeper than their key.
+
+fn indent_of(b: [u8], from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    while from + n < to && b[from + n] == ' ' { n += 1 }
+    n
+}
+fn line_end(b: [u8], from: u64) -> u64 { b.find_byte(std.num.min(from, b.len()), b.len(), '\n') }
+fn next_line(b: [u8], eol: u64) -> u64 { std.num.min(eol + 1, b.len()) }
+
+fn append(mut o: Vec<u8>, s: [u8]) { if o.len() + s.len() <= MAX_SCALAR { o.push_bytes(s) } }
+
+/// "key:" at `at`, followed by a space or the line's end: where its value starts.
+fn yaml_key(b: [u8], at: u64, eol: u64, key: str) -> Option<u64> {
+    let v = at + key.len()
+    if v >= eol || b[v] != ':' || !b[at..v].starts_with(key) { return .None }
+    v += 1
+    if v < eol && b[v] != ' ' { return .None }
+    while v < eol && b[v] == ' ' { v += 1 }
+    .Some(v)
+}
+
+/// A whole number of ms at `at`, alone on its line (a comment may follow), or -1.
+fn yaml_ms(b: [u8], from: u64, eol: u64) -> i64 {
+    let v: i64 = 0
+    let at = from
+    while at < eol && std.text.is_ascii_digit(b[at]) && at - from < 10 {
+        v = v * 10 + (b[at] - '0').to_i64()
+        at += 1
+    }
+    let n = at - from
+    while at < eol && b[at] == ' ' { at += 1 }
+    if n > 0 && n < 10 && (at == eol || b[at] == '#') { v } else { -1 }
+}
+
+/// What the escape x in double quotes stands for, with where the text goes on.
+fn yaml_escape(b: [u8], from: u64, mut o: Vec<u8>) -> u64 {
+    let x = b[from]
+    let at = from + 1
+    let digits: u64 = if x == 'x' { 2 } else if x == 'u' { 4 } else if x == 'U' { 8 } else { 0 }
+    if x == '\n' {
+        // an escaped break joins the lines as they are
+        while at < b.len() && b[at] == ' ' { at += 1 }
+    } else if digits > 0 {
+        let c: u64 = 0
+        let i: u64 = 0
+        while i < digits && at < b.len() && std.text.is_ascii_hexdigit(b[at]) {
+            c = c * 16 + std.num.digit_value(b[at]).to_u64()
+            i += 1
+            at += 1
+        }
+        if i == digits && c >= 0x20 && !(c >= 0x7f && c < 0xa0) && c <= 0x10ffff && !(c >= 0xd800 && c <= 0xdfff) {
+            append(mut o, std.text.from_scalar(c.to_u32()))
+        }
+    } else if x == '"' || x == '\\' || x == '/' {
+        append(mut o, [x])
+    } else if x == 'n' || x == 't' || x == ' ' || x == '_' {
+        // a lyric line has no breaks
+        append(mut o, " ")
+    }
+    // the rest stand for control characters: dropped
+    at
+}
+
+/// The value starting at `from` (eol ends its line) of a key in column kcol, on one line, and where the
+/// next line not part of it starts.
+fn yaml_scalar(b: [u8], from: u64, first_eol: u64, kcol: u64) -> (str, u64) {
+    let o: Vec<u8> = []
+    let at = from
+    let eol = first_eol
+    if at == eol || b[at] == '#' {
+        // nothing on the key's line: it may be on the next, deeper one
+        let n = next_line(b, eol)
+        let ne = line_end(b, n)
+        let ind = indent_of(b, n, ne)
+        if n >= b.len() || ind <= kcol || n + ind == ne { return ("", n) }
+        at = n + ind
+        eol = ne
+    }
+    let q = b[at]
+    if q == '\'' || q == '"' {
+        at += 1
+        while at < b.len() {
+            if b[at] == q {
+                at += 1
+                if q == '\'' && at < b.len() && b[at] == '\'' {
+                    append(mut o, "'")
+                    at += 1
+                    continue
+                }
+                break
+            }
+            if b[at] == '\n' {
+                // folded: a break and the next line's indent are one space
+                while o.len() > 0 && o[o.len() - 1] == ' ' { let _ = o.pop() ?? 0 }
+                append(mut o, " ")
+                while at < b.len() && (b[at] == '\n' || b[at] == ' ') { at += 1 }
+                continue
+            }
+            if q == '"' && b[at] == '\\' && at + 1 < b.len() {
+                at = yaml_escape(b, at + 1, mut o)
+                continue
+            }
+            append(mut o, [b[at]])
+            at += 1
+        }
+        // after the quote: a comment, at most
+        return (std.text.from_utf8_lossy(o), next_line(b, line_end(b, at)))
+    }
+    if q == '|' || q == '>' {
+        // a block: its lines, deeper than the key, joined by spaces
+        let n = next_line(b, eol)
+        while n < b.len() {
+            let ne = line_end(b, n)
+            let ind = indent_of(b, n, ne)
+            if n + ind != ne {
+                if ind <= kcol { break }
+                if o.len() > 0 { append(mut o, " ") }
+                append(mut o, b[n + ind..ne])
+            }
+            n = next_line(b, ne)
+        }
+        return (std.text.from_utf8_lossy(o), n)
+    }
+    // plain: to the line's end, less a " #" comment; then any deeper lines
+    while true {
+        let t = eol
+        for c in at..eol {
+            if b[c] == '#' && c > at && b[c - 1] == ' ' {
+                t = c
+                break
+            }
+        }
+        while t > at && b[t - 1] == ' ' { t -= 1 }
+        if o.len() > 0 && t > at { append(mut o, " ") }
+        append(mut o, b[at..t])
+        let n = next_line(b, eol)
+        let ne = line_end(b, n)
+        let ind = indent_of(b, n, ne)
+        if n >= b.len() || ind <= kcol || n + ind == ne || b[n + ind] == '#' { return (std.text.from_utf8_lossy(o), n) }
+        at = n + ind
+        eol = ne
+    }
+    ("", b.len())
+}
+
+/// The line and the word being read, -1 for a time not given.
+struct Yaml {
+    song: Song = Song {},
+    line_open: bool = false,
+    lms: i64 = -1,
+    /// the line's own text, for a line without words
+    ltext: str = "",
+    /// the line's text, from its words
+    text: str = "",
+    words: Vec<LyWord> = [],
+    word_open: bool = false,
+    wms: i64 = -1,
+    wtext: str = "",
+}
+
+fn Yaml.close_word(mut y: Yaml) {
+    if !y.word_open { return }
+    y.word_open = false
+    if y.text.len() + y.wtext.len() > MAX_SCALAR { return }
+    let n = y.words.len()
+    if y.wms >= 0 && n < MAX_LINE_WORDS {
+        y.words.push(LyWord { ms: y.wms, off: y.text.len(), len: y.wtext.len() })
+    } else if n > 0 {
+        // untimed: lit with the word before
+        y.words[n - 1].len += y.wtext.len()
+    }
+    y.text.push(y.wtext)
+}
+
+fn Yaml.close_line(mut y: Yaml) {
+    y.close_word()
+    if y.line_open && y.lms >= 0 {
+        let _ = if y.words.len() > 0 && y.text.len() > 0 { y.song.add_line(y.lms, y.text, y.words) } else { y.song.add_line(y.lms, y.ltext, []) }
+    }
+    y.line_open = false
+}
+
+/// lyricsfile into a song. Without words when it times none: the LRC is used then.
+pub fn parse_yaml(src: str) -> Song {
+    let text = clean(src)
+    let b: [u8] = text
+    let y = Yaml {}
+    let in_lines = false
+    let in_words = false
+    // columns: of the lines' "-", their keys, the words' "-", their keys, once seen
+    let ldash: Option<u64> = .None
+    let lkey: u64 = 0
+    let wdash: Option<u64> = .None
+    let wkey: u64 = 0
+    let s: u64 = 0
+    while s < b.len() {
+        let eol = line_end(b, s)
+        let from = s
+        s = next_line(b, eol)
+        let ind = indent_of(b, from, eol)
+        let bd = from + ind
+        if bd == eol || b[bd] == '#' { continue }
+        let dash = b[bd] == '-' && (bd + 1 == eol || b[bd + 1] == ' ')
+        if ind == 0 && !dash {
+            // a top-level key: only lines: matters
+            y.close_line()
+            in_lines = yaml_key(b, bd, eol, "lines") is .Some(_)
+            in_words = false
+            ldash = .None
+            continue
+        }
+        if !in_lines { continue }
+        let k = bd
+        if dash {
+            k += 1
+            while k < eol && b[k] == ' ' { k += 1 }
+        }
+        // "-" alone: its keys follow, 2 further in
+        let kcol = if k == eol { ind + 2 } else { k - from }
+        let ld = ldash ?? ind
+        if dash { ldash = .Some(ld) }
+        if dash && ind == ld {
+            y.close_line()
+            y.line_open = true
+            y.lms = -1
+            y.words = []
+            y.text = ""
+            y.ltext = ""
+            in_words = false
+            lkey = kcol
+            wdash = .None
+        } else if dash && in_words && y.line_open && ind > ld && (wdash ?? ind) == ind {
+            y.close_word()
+            y.word_open = true
+            y.wms = -1
+            y.wtext = ""
+            wdash = .Some(ind)
+            wkey = kcol
+        } else if !dash && y.line_open && kcol == lkey {
+            // a key of the line
+            y.close_word()
+            in_words = false
+        } else if dash || !y.word_open || kcol != wkey {
+            // not a key of the word either
+            continue
+        }
+        if k == eol { continue }
+        if !y.word_open {
+            if yaml_key(b, k, eol, "words") is .Some(v) {
+                if v == eol || b[v] == '#' {
+                    in_words = true
+                    continue
+                }
+            }
+        }
+        if yaml_key(b, k, eol, "text") is .Some(v) {
+            let (t, next) = yaml_scalar(b, v, eol, kcol)
+            s = next
+            if y.word_open { y.wtext = move t } else { y.ltext = move t }
+        } else if yaml_key(b, k, eol, "start_ms") is .Some(v) {
+            if y.word_open { y.wms = yaml_ms(b, v, eol) } else { y.lms = yaml_ms(b, v, eol) }
+        }
+    }
+    y.close_line()
+    y.song.finish(0)
+    y.song.clone()
+}
+
+// ---- LRCLIB's answers ----
+
+struct Rec { synced: Option<str>, yaml: Option<str>, instrumental: bool, plain: bool, duration: Option<f64>, status: i64 }
+
+fn text_of(c: std.json.Cursor, key: str) -> Option<str> { c.opt_str(key) catch { _ => .None } }
+
+fn record(c: std.json.Cursor) -> Rec {
+    Rec {
+        synced: text_of(c, "syncedLyrics"),
+        yaml: text_of(c, "lyricsfile"),
+        instrumental: (c.opt_bool("instrumental") catch { _ => .None }) ?? false,
+        plain: (text_of(c, "plainLyrics") ?? "").len() > 0,
+        duration: c.opt_f64("duration") catch { _ => .None },
+        status: (c.opt_i64("statusCode") catch { _ => .None }) ?? 200,
+    }
+}
+
+/// The lyrics in a record: word timing when its Lyricsfile has it, else the LRC's.
+fn Rec.read(r: Rec) -> (LyState, Song) {
+    if r.instrumental { return (.Instrumental, Song {}) }
+    if r.yaml is .Some(y) {
+        let s = parse_yaml(y)
+        if s.words.len() > 0 { return (.Synced, move s) }
+    }
+    if r.synced is .Some(l) {
+        let s = parse_lrc(l)
+        if s.lines.len() > 0 { return (.Synced, move s) }
+    }
+    (if r.plain { .Unsynced } else { .NotFound }, Song {})
+}
+
+/// /api/get: one record, or {"statusCode":404,..} when there is no match.
+pub fn answer_get(resp: [u8]) -> (LyState, Song) {
+    let text = std.text.from_utf8_lossy(resp)
+    let c = std.json.Cursor.new(text)
+    let kind = c.kind() catch { _ => return (.Failed, Song {}) }
+    if kind != std.json.Kind.Object { return (.Failed, Song {}) }
+    let r = record(c)
+    if r.status == 404 { return (.NotFound, Song {}) }
+    if r.status != 200 { return (.Failed, Song {}) }
+    r.read()
+}
+
+/// /api/search: a list of records. The timed one nearest the track's length, within DUR_SLACK: another
+/// length is another version, and its timing would be off.
+pub fn answer_search(resp: [u8], want: f64) -> (LyState, Song) {
+    let text = std.text.from_utf8_lossy(resp)
+    let c = std.json.Cursor.new(text)
+    let kind = c.kind() catch { _ => return (.Failed, Song {}) }
+    if kind != std.json.Kind.Array { return (.Failed, Song {}) }
+    let best: Option<Rec> = .None
+    let bestk = 1e9
+    let plain = false
+    let instrumental = false
+    for _ in 0..MAX_RESULTS {
+        let .Some(e) = c.next_elem() catch { _ => .None } else { break }
+        let r = record(e)
+        let d = if want > 0.0 { std.f64.abs((r.duration ?? want) - want) } else { 0.0 }
+        if d > DUR_SLACK { continue }
+        plain = plain || r.plain
+        instrumental = instrumental || r.instrumental
+        // nearest first, but a Lyricsfile (word timing, often) outweighs half a second
+        let k = d + if r.yaml is .Some(_) { 0.0 } else { 0.5 }
+        if (r.yaml is .Some(_) || r.synced is .Some(_)) && !r.instrumental && k < bestk {
+            bestk = k
+            best = .Some(move r)
+        }
+    }
+    if best is .Some(r) {
+        let got = r.read()
+        if got.0 == LyState.Synced { return move got }
+    }
+    (if instrumental { .Instrumental } else if plain { .Unsynced } else { .NotFound }, Song {})
+}
+
+// ---- curl ----
+
+fn Lyrics.stop_curl(mut l: Lyrics) needs { Px } {
+    if l.fd >= 0 { close_fd(l.fd) }
+    l.fd = -1
+    if l.pid > 0 {
+        // it writes no files: nothing to tidy, and the screen never waits
+        let _ = Px.kill(-l.pid, SIGKILL)
+        let _ = reap(l.pid)
+    }
+    l.pid = -1
+    l.resp = []
+}
+
+pub fn Lyrics.clear(mut l: Lyrics) needs { Px } {
+    l.stop_curl()
+    l = Lyrics {}
+}
+
+/// s as sent: up to its first ';' with cut (tags list several artists that way), trimmed, MAX_FIELD at most.
+fn field(s: str, cut: bool) -> str {
+    let b: [u8] = s
+    let from: u64 = 0
+    while from < b.len() && b[from] == ' ' { from += 1 }
+    let to = if cut { b.find_byte(from, b.len(), ';') } else { b.len() }
+    while to > from && b[to - 1] == ' ' { to -= 1 }
+    if to - from > MAX_FIELD {
+        to = from + MAX_FIELD
+        while to > from && is_cont(b[to]) { to -= 1 }
+    }
+    s[from..to].clone()
+}
+
+fn percent(s: str) -> str {
+    let o = ""
+    let b: [u8] = s
+    for c in b {
+        if std.text.is_ascii_digit(c) || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.' || c == '~' {
+            o.push_scalar(c.to_u32())
+        } else {
+            o.push("%${std.text.fmt_hex_u64_upper(c.to_u64(), 2)}")
+        }
+    }
+    o
+}
+
+/// The title less a "(feat. ...)" part, for the search: tags name guests there, LRCLIB often not.
+fn bare_title(t: str) -> str {
+    let cut = t.len()
+    for m in [" (feat", " [feat", " (ft.", " [ft.", " (with ", " feat.", " ft. "] {
+        cut = std.num.min(cut, std.text.find_fold_from(t, m, 0) ?? cut)
+    }
+    let b = std.text.trim_end(t[..cut])
+    if b.len() > 0 { b } else { t.clone() }
+}
+
+/// The two queries for a track, as curl's options: the exact lookup, and the search should it find
+/// nothing, by artist and title alone. .None without an artist or a title.
+pub fn queries(artist: str, title: str, album: str, duration: f64) -> Option<(str, str)> {
+    let a = field(artist, true)
+    let t = field(title, false)
+    let al = field(album, false)
+    if a.len() == 0 || t.len() == 0 { return .None }
+    let get = "url = \"https://lrclib.net/api/get?artist_name=${percent(a)}&track_name=${percent(t)}"
+    if al.len() > 0 { get.push("&album_name=${percent(al)}") }
+    if duration >= 1.0 && duration <= 3600.0 { get.push("&duration=${(duration + 0.5).to_i64()}") }
+    get.push("\"\n")
+    .Some((get, "url = \"https://lrclib.net/api/search?artist_name=${percent(a)}&track_name=${percent(bare_title(t))}\"\n"))
+}
+
+/// Starts curl with the query cfg on its stdin.
+fn Lyrics.spawn(mut l: Lyrics, cfg: str) -> LyState needs { Px, std.sys.Env, std.sys.Fs } {
+    let .Some((ir, iw)) = pipe() else { return .Failed }
+    let .Some((or_, ow)) = pipe() else {
+        close_fd(ir)
+        close_fd(iw)
+        return .Failed
+    }
+    // curl reads the rest of its options, the query, from stdin (-K -)
+    let c = Child {
+        argv: [
+            "curl", "-q", "-s", "-g", "--compressed", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "8",
+            "--max-time", "15", "--max-filesize", "4194304", "-A", "tunes v0.1", "-K", "-",
+        ],
+        fds: [.Fd(ir), .Fd(ow), .Null],
+        unset: ["SSLKEYLOGFILE="],
+        group: true,
+    }
+    let pid = c.spawn()
+    close_fd(ir)
+    close_fd(ow)
+    let .Some(id) = pid else {
+        close_fd(iw)
+        close_fd(or_)
+        return if in_path("curl") { .Failed } else { .NoCurl }
+    }
+    // a few hundred bytes, under what a pipe holds: the write doesn't wait for curl
+    write_all(iw, cfg)
+    close_fd(iw)
+    let _ = Px.fcntl(or_, 4, O_NONBLOCK)
+    l.pid = id
+    l.fd = or_
+    .Fetching
+}
+
+/// Whether some directory of PATH has it.
+fn in_path(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    for d in (std.sys.Env.var("PATH") ?? "").split(":") { if stat_of("$d/$name") is .Some(_) { return true } }
+    false
+}
+
+pub fn Lyrics.fetch(mut l: Lyrics, id: i64, artist: str, title: str, album: str, duration: f64) needs { Px, std.sys.Env, std.sys.Fs } {
+    l.clear()
+    l.id = id
+    l.want = duration
+    if queries(artist, title, album, duration) is .Some(q) {
+        l.state = l.spawn(q.0)
+        if l.state == LyState.Fetching { l.search = q.1.clone() }
+    } else {
+        l.state = .NoTags
+    }
+}
+
+/// curl ended its output, so it is exiting: wait for that, but at most 0.2 s, so a program posing as
+/// curl that closes its output and stays can't hold up the screen. Whether it exited well.
+fn Lyrics.reap_curl(mut l: Lyrics) -> bool needs { Px, std.sys.Clock } {
+    let pid = l.pid
+    l.pid = -1
+    for _ in 0..100 {
+        let st: i32 = 0
+        if Px.waitpid(pid, mut st, 1) != 0 { return st == 0 }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let _ = Px.kill(-pid, SIGKILL)
+    let _ = reap(pid)
+    false
+}
+
+/// When fd is readable: takes what curl wrote; at its end, the lyrics, or the search when the exact
+/// lookup found nothing. Whether the lookup is over (state says how it went).
+pub fn Lyrics.read(mut l: Lyrics) -> bool needs { Px, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    if l.fd < 0 { return false }
+    while true {
+        let .Some(b) = read_fd(l.fd, 65536) else { return false }
+        if b.len() == 0 { break }
+        if l.resp.len() + b.len() > MAX_RESP {
+            l.stop_curl()
+            l.state = .Failed
+            return true
+        }
+        l.resp.push_bytes(b)
+    }
+    close_fd(l.fd)
+    l.fd = -1
+    let resp = std.mem.replace(mut l.resp, [])
+    let good = l.reap_curl()
+    let (state, song) = if !good { (LyState.Failed, Song {}) } else if l.got is .Some(_) { answer_search(resp, l.want) } else { answer_get(resp) }
+    l.state = state
+    l.song = move song
+    let search = std.mem.replace(mut l.search, "")
+    if l.got is .Some(g) {
+        // the exact match's untimed lyrics are still known
+        if state != LyState.Synced && g == LyState.Unsynced { l.state = .Unsynced }
+    } else if (state == LyState.NotFound || state == LyState.Unsynced) && search.len() > 0 {
+        // nothing, or nothing timed: other versions may have it
+        l.got = .Some(state)
+        if l.spawn(search) == LyState.Fetching { l.state = .Searching }
+    }
+    l.state != LyState.Searching
+}

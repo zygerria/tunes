@@ -1,0 +1,130 @@
+/// Covers as real images, drawn by ueberzugpp in a window of its own over the terminal's. It is told
+/// what to show with one JSON command per line on its stdin, and shows one image at most, named "tunes".
+namespace tunes
+
+const PIPE_BUF: u64 = 4096
+
+@derive(Copy, Eq)
+pub struct Place { x: i64, y: i64, w: i64, h: i64 }
+
+pub struct Ueb {
+    pid: i32 = -1,
+    fd: i32 = -1,
+    /// the cell size, in pixels, it started with and keeps
+    cellw: i32 = 0,
+    cellh: i32 = 0,
+    /// the file it shows, and where
+    shown: Option<(str, Place)> = .None,
+}
+
+fn cell_size() -> (i32, i32) needs { Px } {
+    let ws: [u16; 4] = [0; 4]
+    if Px.winsize(1, TIOCGWINSZ, mut ws) == 0 && ws[0] > 0 && ws[1] > 0 {
+        ((ws[2] / ws[1]).to_i32(), (ws[3] / ws[0]).to_i32())
+    } else {
+        (0, 0)
+    }
+}
+
+pub fn Ueb.start(mut u: Ueb) needs { Px, std.sys.Env, std.sys.Fs } {
+    // Only the outputs with a window of their own: the others write escape codes to the terminal, which
+    // would land in the middle of what tunes writes. With its stdout on /dev/null they cannot.
+    let out = if std.sys.Env.var("WAYLAND_DISPLAY") is .Some(_) { "wayland" } else if std.sys.Env.var("DISPLAY") is .Some(_) { "x11" } else { return }
+    let .Some((r, w)) = pipe() else { return }
+    let c = Child {
+        // no cache: covers taken out of tracks get a new name each run, and would pile up in it
+        argv: ["ueberzugpp", "layer", "--silent", "--no-cache", "-o", out.clone()],
+        fds: [.Fd(r), .Null, .Null],
+        // Its own memory, a third less: one image thread (covers are a few hundred pixels) and one heap,
+        // which gives freed memory back as tunes' does.
+        fill: [
+            "VIPS_CONCURRENCY=1",
+            "GLIBC_TUNABLES=glibc.malloc.arena_max=1:glibc.malloc.mmap_threshold=131072:glibc.malloc.trim_threshold=131072",
+        ],
+    }
+    let pid = c.spawn()
+    close_fd(r)
+    let .Some(id) = pid else {
+        close_fd(w)
+        return
+    }
+    let _ = Px.fcntl(w, 4, O_NONBLOCK) // F_SETFL: a stuck ueberzugpp must not stop the interface
+    let (cw, ch) = cell_size()
+    u = Ueb { pid: id, fd: w, cellw: cw, cellh: ch }
+}
+
+/// Whether it runs, so that covers are its to draw.
+pub fn Ueb.on(mut u: Ueb) -> bool needs { Px } {
+    if u.pid > 0 && ended(u.pid) {
+        close_fd(u.fd)
+        u = Ueb {}
+    }
+    u.pid > 0
+}
+
+pub fn Ueb.stop(mut u: Ueb) needs { Px, std.sys.Clock } {
+    if !u.on() { return }
+    // with its input closed it exits within its 100 ms polls, its windows going with it
+    close_fd(u.fd)
+    let i: u64 = 0
+    while !ended(u.pid) {
+        if i == 50 { let _ = Px.kill(u.pid, SIGKILL) }
+        std.sys.Clock.sleep(std.time.millis(20))
+        i += 1
+    }
+    u = Ueb {}
+}
+
+pub fn Ueb.resized(mut u: Ueb) needs { Px, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (w, h) = cell_size()
+    // the font size changed
+    if u.on() && (w != u.cellw || h != u.cellh) {
+        u.stop()
+        u.start()
+    }
+}
+
+/// The pixels cols x rows cells cover, 0 if the cell size is not known.
+pub fn Ueb.box(u: Ueb, cols: i64, rows: i64) -> (i32, i32) { (cols.to_i32() * u.cellw, rows.to_i32() * u.cellh) }
+
+pub fn add_command(file: str, at: Place) -> Vec<u8> {
+    let o: Vec<u8> = []
+    o.push_str("{\"action\":\"add\",\"identifier\":\"tunes\",\"scaler\":\"fit_contain\",\"x\":${at.x},\"y\":${at.y},\"max_width\":${at.w},\"max_height\":${at.h},\"path\":\"")
+    let b: [u8] = file
+    for c in b {
+        if c == '"' || c == '\\' {
+            o.push('\\')
+            o.push(c)
+        } else if c < 0x20 {
+            o.push_str("\\u${std.text.fmt_hex_u64(c.to_u64(), 4)}")
+        } else {
+            o.push(c)
+        }
+    }
+    o.push_str("\"}\n")
+    o
+}
+
+/// Shows file there, or nothing.
+pub fn Ueb.show(mut u: Ueb, file: Option<(str, Place)>) needs { Px } {
+    if !u.on() { return }
+    let same = match (file, u.shown) {
+        (.Some(a), .Some(b)) => a.0 == b.0 && a.1 == b.1,
+        (.None, .None) => true,
+        _ => false,
+    }
+    if same { return }
+    let next = file.clone()
+    let cmd: Vec<u8> = if next is .Some(n) { add_command(n.0, n.1) } else { [] }
+    if cmd.len() > PIPE_BUF {
+        // a path too long to send: at least take the old image away
+        if u.shown is .None { return }
+        next = .None
+    }
+    if next is .None {
+        cmd = []
+        cmd.push_str("{\"action\":\"remove\",\"identifier\":\"tunes\"}\n")
+    }
+    // Up to PIPE_BUF bytes go into a pipe whole or not at all: when it is full, this is tried again next time.
+    if write_fd(u.fd, cmd) == cmd.len().to_i64() { u.shown = move next }
+}

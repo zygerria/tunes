@@ -1,0 +1,121 @@
+/// make test
+namespace tunes
+
+fn close_to(a: f64, b: f64, by: f64) -> bool { std.f64.abs(a - b) <= by }
+
+test "a full-scale 997 Hz sine in both channels measures 0 LUFS, and mono counts as dual mono" {
+    // BS.1770: 0 dBFS in one channel is -3.01 LUFS, so in two it is 0
+    for ch in [1i32, 2i32] {
+        let m = Meter.new(48000, ch)
+        let s = Vec.with_capacity<f32>(48000 * 4)
+        for i in 0u64..96000 {
+            let v = std.f64.sin(2.0 * std.f64.PI * 997.0 * i.to_f64() / 48000.0).to_f32()
+            for _ in 0..ch { s.push(v) }
+        }
+        m.feed(s)
+        assert close_to(m.lufs() ?? 99.0, 0.0, 0.05)
+        assert close_to(m.peak.to_f64(), 1.0, 0.001)
+    }
+}
+
+test "silence has no loudness" {
+    let m = Meter.new(44100, 2)
+    m.feed(Vec.filled<f32>(88200, 0.0))
+    assert m.lufs() is .None
+}
+
+test "numbers in tags" {
+    assert leading_int(" 7/12") == 7
+    assert leading_int("-3x") == -3
+    assert leading_int("x") == 0
+    assert year_of("c. 1994-05") == 1994
+    assert year_of("94") == 0
+    assert leading_float("-7.25 dB") == Option.Some(-7.25)
+    assert leading_float("+.5") == Option.Some(0.5)
+    assert leading_float("3.") == Option.Some(3.0)
+    assert leading_float("nan") is .None
+    assert leading_float("1e999") is .None
+}
+
+test "LRC: offsets, repeats, words" {
+    let s = parse_lrc("[offset:+100]\n[00:01.50]one\n[00:03][00:09.2] two \n[00:05.00]<00:05.10>a <00:05.60>b\u{1b}[31m")
+    assert [l.ms for l in s.lines] == [1400, 2900, 4900, 9100]
+    assert s.texts[s.lines[3].text] == "two"
+    assert s.texts[s.lines[2].text] == "a b[31m"
+    assert s.lines[2].nw == 2
+    assert s.lines[3].nw == 0
+}
+
+test "Lyricsfile: words, quotes, folding" {
+    let s = parse_yaml("""
+        lines:
+        - text: Yung Exclusive
+          start_ms: 930
+          words:
+          - text: 'Yung '
+            start_ms: 930
+          - text: "Exc\\u006cusive"
+            start_ms: 1300
+        - text: 'it''s
+            folded'
+          start_ms: 4000
+        """)
+    assert s.lines.len() == 2
+    assert s.words.len() == 2
+    assert s.texts[0] == "Yung Exclusive"
+    assert s.texts[1] == "it's folded"
+}
+
+test "nothing is asked about a track without an artist, and only the first artist is sent" {
+    assert queries("", "Title", "Album", 100.0) is .None
+    assert queries(" ; ", "Title", "Album", 100.0) is .None
+    let q = queries("A&B; C", "Song (feat. D)", "", 0.0) ?? ("", "")
+    assert q.0 == "url = \"https://lrclib.net/api/get?artist_name=A%26B&track_name=Song%20%28feat.%20D%29\"\n"
+    assert q.1 == "url = \"https://lrclib.net/api/search?artist_name=A%26B&track_name=Song\"\n"
+}
+
+test "a quote or a line break in a tag can't add an option to curl's" {
+    let q = queries("x\"\noutput = \"/tmp/y", "t", "", 0.0) ?? ("", "")
+    assert q.0.split("\n").len() == 2
+    assert q.0.split("\"").len() == 3
+}
+
+test "search ranks as dmenu does" {
+    assert rank("Love · X", ["love"], "love") == Option.Some(1)
+    assert rank("love", ["LOVE"], "LOVE") == Option.Some(0)
+    assert rank("My Love", ["love", "my"], "love my") == Option.Some(2)
+    assert rank("My Love", ["hate"], "hate") is .None
+}
+
+test "the route to the device" {
+    let direct = [Sink { idx: 3, rate: 44100, drv: "module-alsa-card.c", fmt: "s16le" }]
+    let mine = "Sink Input #1\n\tSink: 3\n\t\tapplication.process.id = \"42\"\n"
+    assert route_of(direct, mine, 42, 44100) == "16/44.1"
+    assert route_of(direct, mine, 42, 96000) == "16/44.1 resampled"
+    assert route_of(direct, mine, 7, 44100) == ""
+    let eq = [Sink { idx: 3, rate: 44100, drv: "module-null-sink.c", fmt: "float32le" }, Sink { idx: 4, rate: 48000, drv: "module-alsa-card.c", fmt: "s32le" }]
+    let two = "$mine\nSink Input #2\n\tSink: 4\n\t\tmedia.name = \"eq output\"\n\t\tapplication.name = \"tuieq\"\n"
+    assert route_of(eq, two, 42, 44100) == "32/48 eq resampled"
+}
+
+test "accents read on their background" {
+    for c in [0x02000080u32, 0x02ff0000, 0x02101010, 0x02ffff00] {
+        assert ratio(rel_lum(readable(c, true, 0.0)), 0.0) >= 4.5
+        assert ratio(rel_lum(readable(c, false, 1.0)), 1.0) >= 4.5
+    }
+}
+
+test "names and paths" {
+    assert shown("a;b;  c") == "a, b, c"
+    assert under("/m", "/m/x")
+    assert !under("/m", "/mm/x")
+    assert !under("/m", "/m")
+    assert clock(3661.9) == "1:01:01"
+    assert clock(-1.0) == "0:00"
+    assert track_label(Track { id: 1, path: "", title: "T", artist: 0, album: 0, group: 0, galbum: 0, track: 3, disc: 2, year: 0, duration: 0.0, rg: Gains {} }, true) == "2.03  T"
+}
+
+test "ueberzugpp gets its paths escaped" {
+    let c = std.text.from_utf8_lossy(add_command("/a\"b\\c\n", Place { x: 1, y: 2, w: 3, h: 4 }))
+    assert c.ends_with("\"path\":\"/a\\\"b\\\\c\\u000a\"}\n")
+}

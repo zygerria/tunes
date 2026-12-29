@@ -1,0 +1,499 @@
+/// Playback: a thread that decodes and hands samples to PulseAudio, another that asks pactl what the
+/// device gets, and the state both share with the interface.
+namespace tunes
+
+const VRING: u64 = 32768
+pub const VOL_MIN: i32 = -60
+/// one step below the quietest
+pub const VOL_MUTE: i32 = -61
+const PA_FLOAT32LE: i32 = 5
+const PA_PLAYBACK: i32 = 1
+
+@derive(Copy, Eq)
+pub enum PlayState { Stopped, Playing, Paused }
+
+/// A track to play and the ReplayGain to play it at, dB.
+pub struct Cue { path: str, gain: f64 }
+
+pub struct Status {
+    state: PlayState,
+    pos: f64,
+    dur: f64,
+    /// dB, 0 at most; VOL_MUTE is silent
+    volume: i32,
+    /// ReplayGain applied to the track playing, dB
+    gain: f64,
+    /// "flac 24/96", and what the device gets: "16/48 eq resampled"
+    src: str,
+    route: str,
+    err: str,
+}
+
+struct Shared {
+    pending: Option<Cue> = .None,
+    next: Option<Cue> = .None,
+    cur: str = "",
+    cur_gain: f64 = 0.0,
+    stop_req: bool = false,
+    quit: bool = false,
+    paused: bool = false,
+    seek: Option<f64> = .None,
+    volume: i32 = 0,
+    playing: bool = false,
+    pos: f64 = 0.0,
+    dur: f64 = 0.0,
+    finished: bool = false,
+    advanced: u64 = 0,
+    /// the track could not be played: a file problem, not the sound server's
+    failed: bool = false,
+    src: str = "",
+    route: str = "",
+    err: str = "",
+    /// the rate the sound server was opened with, 0 while it isn't open
+    pa_rate: i32 = 0,
+    /// the last samples sent, mono, for the visualizer; how many ever were, and what was heard when
+    ring: Vec<f32> = [],
+    written: u64 = 0,
+    base: u64 = 0,
+    latency: f64 = 0.0,
+    stamp: f64 = 0.0,
+}
+
+fn Shared.interrupted(s: Shared) -> bool { s.quit || s.stop_req || s.pending is .Some(_) }
+
+pub linear struct Player {
+    st: std.sync.Shared<std.sync.Mutex<Shared>>,
+    wake: Bell,
+    rwake: Bell,
+    th: std.sys.Thread<()>,
+    rth: std.sys.Thread<()>,
+}
+
+/// What a thread is given: the state, and the bell that wakes it.
+linear struct Part { st: std.sync.Shared<std.sync.Mutex<Shared>>, bell: Bell }
+
+/// The sound server's side, only ever touched by the playing thread.
+struct Out { pa: u64 = 0, rate: i32 = 0, ch: i32 = 0, gain: f32 = 1.0 }
+
+fn Out.flush(o: Out) needs { Pulse } {
+    let err: i32 = 0
+    if o.pa != 0 { let _ = Pulse.flush(o.pa, mut err) }
+}
+fn Out.drain(o: Out) needs { Pulse } {
+    let err: i32 = 0
+    if o.pa != 0 { let _ = Pulse.drain(o.pa, mut err) }
+}
+fn Out.close(mut o: Out) needs { Pulse } {
+    if o.pa != 0 { Pulse.close(o.pa) }
+    o.pa = 0
+}
+
+/// The server open for this format; the error, or nothing.
+fn Out.ensure(mut o: Out, rate: i32, ch: i32) -> Option<str> needs { Px, Pulse } {
+    if o.pa != 0 && o.rate == rate && o.ch == ch { return .None }
+    o.drain()
+    o.close()
+    let ss = PaSpec { format: PA_FLOAT32LE, rate: rate.to_u32(), channels: ch.to_u8() }
+    let any: u32 = 0xffffffff
+    // 120 ms of it
+    let target = (rate.to_u64() * 120 / 1000 * ch.to_u64() * 4).to_u32()
+    let ba = PaAttr { maxlength: any, tlength: target, prebuf: any, minreq: any, fragsize: any }
+    let err: i32 = 0
+    o.pa = Pulse.open(0, b"tunes\0", PA_PLAYBACK, 0, b"music\0", ss, 0, ba, mut err)
+    if o.pa == 0 { return .Some("audio: ${text_at(Pulse.strerror(err))}") }
+    o.rate = rate
+    o.ch = ch
+    .None
+}
+
+fn db_gain(db: f64) -> f64 { std.f64.pow(10.0, db / 20.0) }
+
+/// Sends a block, which ends end_t seconds into the track; whether the server took it.
+fn emit(p: Part, mut o: Out, mut s: [f32], end_t: f64) -> bool needs { Px, Pulse, std.sys.Clock } {
+    let ch = o.ch.to_u64()
+    let frames = s.len() / ch
+    let from = o.gain
+    let to = std.sync.Shared.with_mutex(p.st) { mut b =>
+        for i in 0..frames {
+            b.ring[(b.written + i) % VRING] = if ch == 2 { (s[i * 2] + s[i * 2 + 1]) * 0.5 } else { s[i] }
+        }
+        b.written += frames
+        // both are exactly 1 at 0 dB, so with no volume cut or gain the samples go out untouched
+        if b.paused || b.volume <= VOL_MUTE { 0.0 } else { (db_gain(b.volume.to_f64()) * db_gain(b.cur_gain)).to_f32() }
+    }
+    // gain ramps across the block, so volume steps, pause and resume don't click
+    if from != 1.0 || to != 1.0 {
+        for i in 0..frames {
+            let g = from + (to - from) * (i + 1).to_f32() / frames.to_f32()
+            for c in 0..ch { s[i * ch + c] = s[i * ch + c] * g }
+        }
+    }
+    o.gain = to
+    let err: i32 = 0
+    if Pulse.play(o.pa, s, size(s.len() * 4), mut err) < 0 {
+        let msg = text_at(Pulse.strerror(err))
+        std.sync.Shared.with_mutex(p.st) { mut b => b.err = msg.clone() }
+        return false
+    }
+    let latency = Pulse.latency(o.pa, mut err).to_f64() / 1e6
+    let now = now_s()
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        b.pos = std.f64.max(end_t - latency, 0.0)
+        b.base = b.written
+        b.latency = latency
+        b.stamp = now
+    }
+    true
+}
+
+enum Ended { Played, Broken, Interrupted }
+
+fn say(p: Part, msg: str) needs {} { std.sync.Shared.with_mutex(p.st) { mut b => b.err = msg.clone() } }
+
+/// What the playing thread should do before its next block.
+enum Step { Go, Wait, Leave, Seek(f64) }
+
+fn play_file(p: Part, mut o: Out, path: str) -> Ended needs { Px, Av, Pulse, std.sys.Clock } {
+    let a = Audio {}
+    defer a.close()
+    if a.open(path) is .Some(msg) {
+        say(p, msg)
+        return .Broken
+    }
+    let src = a.describe()
+    let dur = duration_of(a.fc)
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        b.src = src.clone()
+        if dur is .Some(d) { b.dur = d }
+    }
+    if o.ensure(a.rate, a.ch) is .Some(msg) {
+        say(p, msg)
+        std.sync.Shared.with_mutex(p.st) { mut b => b.pa_rate = 0 }
+        return .Interrupted
+    }
+    std.sync.Shared.with_mutex(p.st) { mut b => b.pa_rate = a.rate }
+    while true {
+        let silent = o.gain == 0.0
+        let step = std.sync.Shared.with_mutex(p.st) { mut b =>
+            if b.interrupted() { return Step.Leave }
+            // after a pause one more block plays, fading out (see emit), before the wait
+            if b.paused && silent { return Step.Wait }
+            if b.seek is .Some(t) {
+                b.seek = .None
+                return Step.Seek(t)
+            }
+            Step.Go
+        }
+        match step {
+            .Leave => return .Interrupted,
+            .Wait => {
+                p.bell.wait(-1)
+                continue
+            }
+            .Seek(t) => if a.seek(t) {
+                o.flush()
+                o.gain = 0.0 // fade in from the new spot
+                std.sync.Shared.with_mutex(p.st) { mut b => b.pos = t }
+            },
+            .Go => {}
+        }
+        a.feed()
+        while true {
+            match a.next() {
+                .Frames => if a.out.len() > 0 {
+                    let t = a.t
+                    if !emit(p, mut o, mut a.out, t) { return .Interrupted }
+                },
+                .More => break,
+                .Broken => {
+                    say(p, "cannot set up audio conversion")
+                    return .Broken
+                }
+                .End => {
+                    // with a track to follow, its samples join on without a gap
+                    let follows = std.sync.Shared.with_mutex(p.st) { mut b => b.next is .Some(_) }
+                    if !follows { o.drain() }
+                    return .Played
+                }
+            }
+        }
+    }
+    .Interrupted
+}
+
+fn play_run(move p: Part) needs { Px, Av, Pulse, std.sys.Clock } {
+    let o = Out {}
+    while true {
+        let quit = false
+        let start = std.sync.Shared.with_mutex(p.st) { mut b =>
+            quit = b.quit
+            let c = std.mem.replace(mut b.pending, .None)
+            if c is .Some(x) {
+                b.cur = x.path.clone()
+                b.cur_gain = x.gain
+                b.stop_req = false
+                b.paused = false
+                b.seek = .None
+                b.playing = true
+                b.pos = 0.0
+                b.dur = 0.0
+                b.err = ""
+            }
+            move c
+        }
+        if quit { break }
+        let .Some(cue) = move start else {
+            p.bell.wait(-1)
+            continue
+        }
+        o.flush()
+        let path = cue.path.clone()
+        while path.len() > 0 {
+            let end = play_file(p, mut o, path)
+            path = std.sync.Shared.with_mutex(p.st) { mut b =>
+                if b.pending is .Some(_) { return "" }
+                if end is .Played && !b.stop_req && !b.quit {
+                    let n = std.mem.replace(mut b.next, .None)
+                    if n is .Some(x) {
+                        b.cur = x.path.clone()
+                        b.cur_gain = x.gain
+                        b.advanced += 1
+                        b.pos = 0.0
+                        b.dur = 0.0
+                        b.err = ""
+                        return x.path.clone()
+                    }
+                }
+                b.playing = false
+                b.src = ""
+                match end {
+                    .Played => b.finished = !b.stop_req,
+                    .Broken => b.failed = true,
+                    .Interrupted => {}
+                }
+                ""
+            }
+            let stopped = std.sync.Shared.with_mutex(p.st) { mut b => b.stop_req }
+            if stopped { o.flush() }
+        }
+    }
+    o.flush()
+    o.close()
+    let Part { st, bell: _ } = move p
+    std.sync.Shared.release_mutex(move st)
+}
+
+struct Sink { idx: i32, rate: i32, drv: str, fmt: str }
+
+fn pactl(what: str) -> str needs { Px, std.sys.Fs } {
+    let argv: Vec<str> = ["pactl", "list"]
+    for w in what.split(" ") { argv.push(w.clone()) }
+    let out = Child { argv, set: ["LC_ALL=C"] }.output(1 << 20)
+    if out is .Some(o) { std.text.from_utf8_lossy(o.0) } else { "" }
+}
+
+/// What the device gets, followed from our stream through tuieq's EQ sink if it goes there, as
+/// "<bits>/<kHz>", plus " eq" and " resampled" when a sink on the way runs at another rate than the
+/// track. Empty when pactl can't tell.
+fn probe_route(rate: i32) -> str needs { Px, std.sys.Fs } {
+    let sinks: Vec<Sink> = []
+    for l in pactl("short sinks").lines() {
+        let w = l.split_whitespace()
+        // index, name, driver, format, channels, rate
+        if w.len() >= 6 { sinks.push(Sink { idx: leading_int(w[0]), drv: w[2].clone(), fmt: w[3].clone(), rate: leading_int(w[5]) }) }
+    }
+    route_of(sinks, pactl("sink-inputs"), Px.getpid(), rate)
+}
+
+fn sink_at(sinks: [Sink], idx: i32) -> Option<u64> {
+    for i in 0..sinks.len() { if sinks[i].idx == idx { return .Some(i) } }
+    .None
+}
+
+fn route_of(sinks: [Sink], inputs: str, me: i32, rate: i32) -> str {
+    let mine: i32 = -1
+    let eqout: i32 = -1
+    let sink: i32 = -1
+    let pid: i32 = 0
+    let eq: i32 = 0
+    let lines = inputs.lines()
+    // one more, to close the last block
+    lines.push("Sink Input #")
+    for l in lines {
+        if l.starts_with("Sink Input #") {
+            if pid == me { mine = sink }
+            if eq == 2 { eqout = sink }
+            sink = -1
+            pid = 0
+            eq = 0
+        } else if l.starts_with("\tSink: ") {
+            sink = leading_int(l[7..])
+        } else if l.contains("application.process.id = \"") {
+            pid = leading_int(l[(l.find("= \"") ?? 0) + 3..])
+        } else if l.contains("media.name = \"eq output\"") || l.contains("application.name = \"tuieq\"") {
+            eq += 1
+        }
+    }
+    let .Some(a) = sink_at(sinks, mine) else { return "" }
+    let through = sinks[a].drv.contains("null-sink") && eqout >= 0
+    let dev = a
+    if through {
+        let .Some(d) = sink_at(sinks, eqout) else { return "" }
+        dev = d
+    }
+    let fmt = sinks[dev].fmt.clone()
+    let bits = if fmt.starts_with("s16") { "16" } else if fmt.starts_with("s24") { "24" } else if fmt.starts_with("s32") { "32" } else if fmt.starts_with("float32") { "32f" } else { fmt }
+    let resampled = sinks[a].rate != rate || sinks[dev].rate != sinks[a].rate
+    "$bits/${khz(sinks[dev].rate)}${if through { " eq" } else { "" }}${if resampled { " resampled" } else { "" }}"
+}
+
+fn route_run(move p: Part) needs { Px, std.sys.Fs } {
+    while true {
+        p.bell.wait(2000)
+        let quit = false
+        let rate = std.sync.Shared.with_mutex(p.st) { mut b =>
+            quit = b.quit
+            if b.playing && !b.paused { b.pa_rate } else { 0 }
+        }
+        if quit { break }
+        let route = if rate > 0 { probe_route(rate) } else { "" }
+        std.sync.Shared.with_mutex(p.st) { mut b => if rate > 0 || !b.playing { b.route = route.clone() } }
+    }
+    let Part { st, bell: _ } = move p
+    std.sync.Shared.release_mutex(move st)
+}
+
+pub fn Player.new() -> Player needs { Px, Av, Pulse, std.sys.Clock, std.sys.Fs, std.sys.Threads } fails { std.sys.IoError } {
+    let st = std.sync.Shared.new_mutex(Shared { ring: Vec.filled<f32>(VRING, 0.0) })
+    let wake = Bell.new()
+    let rwake = Bell.new()
+    let th = start(st, wake, "play", { move p => play_run(move p) }) catch { std.sys.IoError { path, kind } => {
+        std.sync.Shared.release_mutex(move st)
+        fail std.sys.IoError { path, kind }
+    } }
+    let rth = start(st, rwake, "route", { move p => route_run(move p) }) catch { std.sys.IoError { path, kind } => {
+        std.sync.Shared.with_mutex(st) { mut b => b.quit = true }
+        wake.ring()
+        std.sys.Thread.join(move th)
+        std.sync.Shared.release_mutex(move st)
+        fail std.sys.IoError { path, kind }
+    } }
+    Player { st: move st, wake, rwake, th: move th, rth: move rth }
+}
+
+fn start(st: std.sync.Shared<std.sync.Mutex<Shared>>, bell: Bell, name: str, run: (move Part) -> ()) -> std.sys.Thread<()> needs { std.sys.Threads } fails { std.sys.IoError } {
+    match move std.sys.Thread.spawn(Part { st: st.share(), bell }, std.sys.Thread.Options { name: .Some(name.clone()) }, run) {
+        .Ok(t) => move t,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            let Part { st: mine, bell: _ } = move arg
+            std.sync.Shared.release_mutex(move mine)
+            fail error
+        }
+    }
+}
+
+pub fn Player.close(move p: Player) needs { Px } {
+    std.sync.Shared.with_mutex(p.st) { mut b => b.quit = true }
+    p.wake.ring()
+    p.rwake.ring()
+    let Player { st, wake, rwake, th, rth } = move p
+    std.sys.Thread.join(move th)
+    std.sys.Thread.join(move rth)
+    close_fd(wake.fd)
+    close_fd(rwake.fd)
+    std.sync.Shared.release_mutex(move st)
+}
+
+pub fn Player.play(p: Player, path: str, gain: f64) needs { Px } {
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        b.pending = .Some(Cue { path: path.clone(), gain })
+        b.finished = false
+        b.advanced = 0
+        b.failed = false
+        b.playing = true
+        b.pos = 0.0
+        b.dur = 0.0
+    }
+    p.wake.ring()
+}
+
+pub fn Player.set_next(p: Player, move next: Option<Cue>) {
+    std.sync.Shared.with_mutex(p.st) { mut b => b.next = next.clone() }
+}
+
+/// New gain for path if it is the track playing; it ramps in over the next block.
+pub fn Player.set_gain(p: Player, path: str, gain: f64) {
+    std.sync.Shared.with_mutex(p.st) { mut b => if b.cur == path { b.cur_gain = gain } }
+}
+
+pub fn Player.toggle(p: Player) needs { Px } {
+    std.sync.Shared.with_mutex(p.st) { mut b => if b.playing { b.paused = !b.paused } }
+    p.wake.ring()
+}
+
+pub fn Player.stop(p: Player) needs { Px } {
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        b.pending = .None
+        b.stop_req = true
+        b.finished = false
+        b.advanced = 0
+        b.failed = false
+    }
+    p.wake.ring()
+}
+
+pub fn Player.seek(p: Player, delta: f64) needs { Px } {
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        if b.playing {
+            let t = std.f64.max((b.seek ?? b.pos) + delta, 0.0)
+            if b.dur > 0.0 { t = std.f64.min(t, std.f64.max(b.dur - 1.0, 0.0)) }
+            b.seek = .Some(t)
+        }
+    }
+    p.wake.ring()
+}
+
+pub fn Player.volume(p: Player, delta: i32) {
+    std.sync.Shared.with_mutex(p.st) { mut b => b.volume = std.num.clamp(b.volume + delta, VOL_MUTE, 0) }
+}
+
+pub fn Player.status(p: Player) -> Status {
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        Status {
+            state: if !b.playing { .Stopped } else if b.paused { .Paused } else { .Playing },
+            pos: b.seek ?? b.pos,
+            dur: b.dur,
+            volume: b.volume,
+            gain: if b.playing { b.cur_gain } else { 0.0 },
+            src: if b.playing { b.src.clone() } else { "" },
+            route: if b.playing { b.route.clone() } else { "" },
+            err: b.err.clone(),
+        }
+    }
+}
+
+/// What happened since the last call: how many tracks it went on to by itself, whether the last one
+/// ended, and whether one would not play.
+pub fn Player.take_events(p: Player) -> (u64, bool, bool) {
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        let got = (b.advanced, b.finished, b.failed)
+        b.advanced = 0
+        b.finished = false
+        b.failed = false
+        got
+    }
+}
+
+/// The last n samples heard, and their rate, while something plays.
+pub fn Player.samples(p: Player, n: u64) -> Option<(Vec<f32>, i32)> needs { std.sys.Clock } {
+    let now = now_s()
+    std.sync.Shared.with_mutex(p.st) { mut b =>
+        if !b.playing || b.paused || b.seek is .Some(_) || b.base < n || b.pa_rate == 0 { return Option.None }
+        let heard = b.base.to_f64() - (b.latency - (now - b.stamp)) * b.pa_rate.to_f64()
+        let end = std.num.clamp(heard.to_u64(), n, b.written)
+        // not further back than the ring goes
+        if b.written - end > VRING - n { end = b.written - (VRING - n) }
+        Option.Some(([b.ring[(end - n + i) % VRING] for i in 0..n], b.pa_rate))
+    }
+}

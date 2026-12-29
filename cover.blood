@@ -1,0 +1,321 @@
+/// Decoding covers. It can take tens of MB (a progressive JPEG needs all its DCT coefficients at once)
+/// which a heap never fully gives back, so it is done by this program run again with --art, and only a
+/// small result comes back over a pipe: the player itself never holds the big buffers.
+namespace tunes
+
+/// longest side of the cover the helper hands back; cells and colors are made from it
+pub const THUMB: i32 = 640
+/// Longest side kept of a decoded cover: a 5000 px one is 75 MB as RGB, and only ever drawn a few
+/// hundred wide.
+const MAXPX: i32 = 1024
+
+/// A frame's size, 0 x 0 for no frame.
+pub fn frame_size(fr: u64) -> (i32, i32) needs { Px } {
+    if fr == 0 { (0, 0) } else { (get_i32(fr + tunes.off.FR_WIDTH), get_i32(fr + tunes.off.FR_HEIGHT)) }
+}
+
+/// An RGB24 frame with room for w x h, its rows without gaps; 0 if it can't be made.
+fn rgb_frame(w: i32, h: i32) -> u64 needs { Px, Av } {
+    let fr = Av.frame_alloc()
+    if fr == 0 { return 0 }
+    set_i32(fr + tunes.off.FR_WIDTH, w)
+    set_i32(fr + tunes.off.FR_HEIGHT, h)
+    set_i32(fr + tunes.off.FR_FORMAT, tunes.off.PIX_RGB24)
+    if Av.frame_get_buffer(fr, 1) >= 0 && get_i32(fr + tunes.off.FR_LINESIZE) == w * 3 { return fr }
+    Av.frame_free(mut fr)
+    0
+}
+
+/// A frame of these w x h pixels.
+pub fn frame_from(rgb: [u8], w: i32, h: i32) -> u64 needs { Px, Av } {
+    let fr = rgb_frame(w, h)
+    if fr != 0 { let _ = Px.store_bytes(get_ptr(fr + tunes.off.FR_DATA), rgb, size(rgb.len())) }
+    fr
+}
+
+/// The pixels of a frame rgb_frame made.
+pub fn frame_rgb(fr: u64) -> Vec<u8> needs { Px } {
+    let (w, h) = frame_size(fr)
+    bytes_at(get_ptr(fr + tunes.off.FR_DATA), w.to_u64() * h.to_u64() * 3)
+}
+
+/// fr as pw x ph RGB24, 0 if it can't be.
+pub fn scale(fr: u64, pw: i32, ph: i32) -> u64 needs { Px, Av } {
+    let (w, h) = frame_size(fr)
+    let sws = Av.sws_context(w, h, get_i32(fr + tunes.off.FR_FORMAT), pw, ph, tunes.off.PIX_RGB24, tunes.off.SWS_FLAGS, 0, 0, 0)
+    if sws == 0 { return 0 }
+    defer Av.sws_free(sws)
+    // swscale only infers full range from the old yuvj formats; a full range yuv420p or yuva444p frame
+    // would otherwise be stretched, crushing its blacks
+    if get_i32(fr + tunes.off.FR_COLOR_RANGE) == tunes.off.RANGE_JPEG {
+        let inv: u64 = 0
+        let tab: u64 = 0
+        let sr: i32 = 0
+        let dr: i32 = 0
+        let br: i32 = 0
+        let con: i32 = 0
+        let sat: i32 = 0
+        if Av.sws_details(sws, mut inv, mut sr, mut tab, mut dr, mut br, mut con, mut sat) >= 0 {
+            let _ = Av.sws_set_details(sws, inv, 1, tab, dr, br, con, sat)
+        }
+    }
+    let out = rgb_frame(pw, ph)
+    if out != 0 {
+        let _ = Av.sws_scale(sws, fr + tunes.off.FR_DATA, fr + tunes.off.FR_LINESIZE, 0, h, out + tunes.off.FR_DATA, out + tunes.off.FR_LINESIZE)
+    }
+    out
+}
+
+/// n * num / den, at least 1
+fn share(n: i32, num: i32, den: i32) -> i32 { std.num.max(n.to_i64() * num.to_i64() / den.to_i64(), 1).to_i32() }
+
+/// The longer side of a JPEG, from its first SOFn marker: the parameters have no size until a frame is
+/// decoded. 0 without one.
+pub fn jpeg_side(d: [u8]) -> i32 {
+    let i: u64 = 2
+    while i + 9 < d.len() && d[i] == 0xff {
+        let m = d[i + 1]
+        if m >= 0xc0 && m <= 0xcf && m != 0xc4 && m != 0xc8 && m != 0xcc {
+            let h = (d[i + 5].to_i32() << 8) | d[i + 6].to_i32()
+            let w = (d[i + 7].to_i32() << 8) | d[i + 8].to_i32()
+            return std.num.max(w, h)
+        }
+        i += 2 + ((d[i + 2].to_u64() << 8) | d[i + 3].to_u64())
+    }
+    0
+}
+
+fn packet_bytes(pkt: u64) -> Vec<u8> needs { Px } {
+    bytes_at(get_ptr(pkt + tunes.off.PKT_DATA), std.num.max(get_i32(pkt + tunes.off.PKT_SIZE), 0).to_u64())
+}
+
+/// The picture in pkt, no bigger than MAXPX; want is the size needed of it. 0 when it can't be decoded.
+fn decode_picture(par: u64, pkt: u64, want: i32) -> u64 needs { Px, Av } {
+    let id = get_i32(par + tunes.off.PAR_CODEC_ID)
+    let codec = Av.find_decoder(id)
+    if codec == 0 { return 0 }
+    let side = if id == tunes.off.CODEC_MJPEG { jpeg_side(packet_bytes(pkt)) } else { 0 }
+    let cc = Av.alloc_context(codec)
+    if cc == 0 { return 0 }
+    defer Av.free_context(mut cc)
+    if Av.params_to_context(cc, par) < 0 { return 0 }
+    // JPEG can be decoded at 1/2, 1/4 or 1/8 size straight from the DCT: far less memory and time
+    let low: i32 = 0
+    let most = get_i32(codec + tunes.off.CODEC_MAX_LOWRES) & 255
+    while low < most && (side >> (low + 1)) >= want { low += 1 }
+    set_i32(cc + tunes.off.CC_LOWRES, low)
+    if Av.open_codec(cc, codec, 0) < 0 || Av.send_packet(cc, pkt) < 0 { return 0 }
+    let _ = Av.send_packet(cc, 0)
+    let fr = Av.frame_alloc()
+    if Av.receive_frame(cc, fr) < 0 {
+        Av.frame_free(mut fr)
+        return 0
+    }
+    let (w, h) = frame_size(fr)
+    let m = std.num.max(w, h)
+    if m <= MAXPX { return fr }
+    let small = scale(fr, share(w, MAXPX, m), share(h, MAXPX, m))
+    Av.frame_free(mut fr)
+    small
+}
+
+/// The demuxer an extension names. Probing tries every one on the first MB (39 ms for an mp3 with a big
+/// tag, 0.5 ms named); a file whose extension lies is probed after all.
+fn demuxer(path: str) -> str {
+    let dot = path.rfind(".") catch { std.NotFound => return "" }
+    let ext = path[dot + 1..].clone()
+    match std.text.ascii_lower_str(ext) {
+        "mp3" => "mp3",
+        "flac" => "flac",
+        "m4a" | "mp4" | "alac" => "mov",
+        "aac" => "aac",
+        "ogg" | "oga" | "opus" => "ogg",
+        "wav" => "wav",
+        "wv" => "wv",
+        "ape" => "ape",
+        "aif" | "aiff" | "aifc" => "aiff",
+        "wma" => "asf",
+        "mka" => "matroska",
+        "dsf" => "dsf",
+        "tta" => "tta",
+        _ => "",
+    }
+}
+
+fn open_named(path: str) -> u64 needs { Px, Av } {
+    let fc: u64 = 0
+    let name = demuxer(path)
+    if name.len() > 0 {
+        let f = Av.find_input_format(cs(name))
+        if f != 0 && Av.open_input(mut fc, cs(path), f, 0) >= 0 { return fc }
+        fc = 0
+    }
+    if Av.open_input(mut fc, cs(path), 0, 0) >= 0 { fc } else { 0 }
+}
+
+/// A cover: its frame, and either the picture as it is in the track or the image file it came from.
+struct Cover { fr: u64 = 0, pic: Vec<u8> = [], img: str = "" }
+
+fn embedded(path: str, want: i32) -> Cover needs { Px, Av } {
+    let fc = open_named(path)
+    if fc == 0 { return Cover {} }
+    defer Av.close_input(mut fc)
+    for i in 0..stream_count(fc) {
+        let st = stream_at(fc, i)
+        if (get_i32(st + tunes.off.ST_DISPOSITION) & tunes.off.DISPOSITION_ATTACHED_PIC) == 0 { continue }
+        let pkt = st + tunes.off.ST_ATTACHED_PIC
+        let pic = packet_bytes(pkt)
+        if pic.len() < 8 { continue }
+        let par = get_ptr(st + tunes.off.ST_CODECPAR)
+        // taggers sometimes label a JPEG as PNG or the reverse; the data's own signature wins
+        if is_png(pic) {
+            set_i32(par + tunes.off.PAR_CODEC_ID, tunes.off.CODEC_PNG)
+        } else if pic[0] == 0xff && pic[1] == 0xd8 && pic[2] == 0xff {
+            set_i32(par + tunes.off.PAR_CODEC_ID, tunes.off.CODEC_MJPEG)
+        }
+        let fr = decode_picture(par, pkt, want)
+        if fr != 0 { return Cover { fr, pic: move pic } }
+    }
+    Cover {}
+}
+
+fn is_png(b: [u8]) -> bool { b.len() >= 4 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G' }
+
+fn load_image(path: str, want: i32) -> u64 needs { Px, Av } {
+    let fc: u64 = 0
+    if Av.open_input(mut fc, cs(path), 0, 0) < 0 { return 0 }
+    defer Av.close_input(mut fc)
+    let pkt = Av.packet_alloc()
+    defer Av.packet_free(mut pkt)
+    if stream_count(fc) == 0 || Av.read_frame(fc, pkt) < 0 { return 0 }
+    let i = get_i32(pkt + tunes.off.PKT_STREAM).to_u32().to_u64()
+    decode_picture(get_ptr(stream_at(fc, i) + tunes.off.ST_CODECPAR), pkt, want)
+}
+
+fn dir_name(path: str) -> str {
+    let i = path.rfind("/") catch { std.NotFound => return "." }
+    path[..i].clone()
+}
+
+fn in_folder(path: str, want: i32) -> Cover needs { Px, Av, std.sys.Fs } {
+    let dir = dir_name(path)
+    let entries = std.sys.Fs.list(dir) ?? []
+    // any case matches: rips made on Windows often have Folder.jpg or Cover.JPG
+    for name in ["cover", "folder", "front", "album", "albumart"] {
+        for ext in ["jpg", "jpeg", "png", "webp"] {
+            for e in entries {
+                if !std.text.eq_ignore_ascii_case(e.name, "$name.$ext") { continue }
+                let img = "$dir/${e.name}"
+                let fr = load_image(img, want)
+                if fr != 0 { return Cover { fr, img: move img } }
+            }
+        }
+    }
+    Cover {}
+}
+
+fn cover_of(path: str, want: i32) -> Cover needs { Px, Av, std.sys.Fs } {
+    let c = embedded(path, want)
+    if c.fr != 0 { move c } else { in_folder(path, want) }
+}
+
+fn write_file(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch { std.sys.IoError { .. } => {
+        try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} }
+        false
+    } }
+}
+
+/// fr scaled to fit w x h, as a PNG.
+fn small_png(fr: u64, w: i32, h: i32) -> Vec<u8> needs { Px, Av } {
+    let (fw, fh) = frame_size(fr)
+    let s = std.f64.min(w.to_f64() / fw.to_f64(), h.to_f64() / fh.to_f64())
+    let pw = std.num.max((fw.to_f64() * s).to_i32(), 1)
+    let ph = std.num.max((fh.to_f64() * s).to_i32(), 1)
+    let codec = Av.find_encoder(tunes.off.CODEC_PNG)
+    if codec == 0 { return [] }
+    let rgb = scale(fr, pw, ph)
+    if rgb == 0 { return [] }
+    defer Av.frame_free(mut rgb)
+    let cc = Av.alloc_context(codec)
+    defer Av.free_context(mut cc)
+    let pkt = Av.packet_alloc()
+    defer Av.packet_free(mut pkt)
+    set_i32(cc + tunes.off.CC_WIDTH, pw)
+    set_i32(cc + tunes.off.CC_HEIGHT, ph)
+    set_i32(cc + tunes.off.CC_PIX_FMT, tunes.off.PIX_RGB24)
+    set_i32(cc + tunes.off.CC_TIME_BASE, 1)
+    set_i32(cc + tunes.off.CC_TIME_BASE + 4, 1)
+    // a temp file read once by ueberzugpp: zlib's default level took most of the time
+    set_i32(cc + tunes.off.CC_COMPRESSION, 1)
+    if Av.open_codec(cc, codec, 0) < 0 || Av.send_frame(cc, rgb) < 0 || Av.send_frame(cc, 0) < 0 || Av.receive_packet(cc, pkt) < 0 {
+        return []
+    }
+    packet_bytes(pkt)
+}
+
+@overflow(wrap)
+fn fnv(b: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for x in b { h = (h ^ x.to_u64()) * 1099511628211 }
+    h
+}
+
+/// The cover as a file no bigger than w x h, its name after F if it is the folder's own or T if it is a
+/// copy in dir to delete. The copy is named by what it is, so an album's tracks give the same name.
+fn file_out(path: str, w: i32, h: i32, dir: str) needs { Px, Av, std.sys.Fs } {
+    let want = if w > 0 && h > 0 && std.num.max(w, h) < MAXPX { std.num.max(w, h) } else { MAXPX }
+    let c = cover_of(path, want)
+    if c.fr == 0 { return }
+    let (fw, fh) = frame_size(c.fr)
+    // box unknown: still never hand over more than MAXPX
+    let bw = if w <= 0 || h <= 0 { fw } else { w }
+    let bh = if w <= 0 || h <= 0 { fh } else { h }
+    let name = "$dir/${std.text.fmt_hex_u64(if c.pic.len() > 0 { fnv(c.pic) } else { 0 }, 16)}-${bw}x$bh"
+    // a frame of MAXPX is a shrunk one, and its cover is bigger than that
+    if fw > bw || fh > bh || fw >= MAXPX || fh >= MAXPX {
+        let png = small_png(c.fr, bw, bh)
+        if png.len() > 0 && write_file("$name.png", png) {
+            write_all(1, "T$name.png")
+            return
+        }
+    }
+    if c.pic.len() > 0 {
+        let file = "$name.${if is_png(c.pic) { "png" } else { "jpg" }}"
+        if write_file(file, c.pic) { write_all(1, "T$file") }
+    } else {
+        write_all(1, "F${c.img}")
+    }
+}
+
+/// THUMB sized RGB of the cover, preceded by its width and height (0 for no cover).
+fn thumb_out(path: str) needs { Px, Av, std.sys.Fs } {
+    let c = cover_of(path, THUMB)
+    let (w, h) = frame_size(c.fr)
+    let m = std.num.max(w, h)
+    let out: Vec<u8> = []
+    let small: u64 = 0
+    if w > 0 && h > 0 { small = if m > THUMB { scale(c.fr, share(w, THUMB, m), share(h, THUMB, m)) } else { scale(c.fr, w, h) } }
+    let (tw, th) = frame_size(small)
+    out.push_u32_le(tw.to_u32())
+    out.push_u32_le(th.to_u32())
+    if small != 0 { out.push_bytes(frame_rgb(small)) }
+    write_all(1, out)
+}
+
+/// tunes --art thumb FILE, or --art file FILE WIDTH HEIGHT DIR
+pub fn art_helper(args: [str]) -> u8 needs { Px, Av, std.sys.Fs } {
+    if args.len() == 2 && args[0] == "thumb" {
+        thumb_out(args[1])
+    } else if args.len() == 5 && args[0] == "file" {
+        file_out(args[1], leading_int(args[2]), leading_int(args[3]), args[4])
+    } else {
+        return 2
+    }
+    0
+}

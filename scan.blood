@@ -1,0 +1,254 @@
+/// Bringing the database in line with the music folders: new and changed files are read on every core,
+/// and one thread writes what they find.
+namespace tunes
+
+const RELAXED: std.sync.Ordering = .Relaxed
+
+pub struct Progress {
+    stop: std.sync.Atomic<bool>,
+    done: std.sync.Atomic<bool>,
+    total: std.sync.Atomic<u64>,
+    processed: std.sync.Atomic<u64>,
+    changed: std.sync.Atomic<u64>,
+    removed: std.sync.Atomic<u64>,
+    failed: std.sync.Atomic<u64>,
+}
+fn Progress.new() -> Progress {
+    Progress {
+        stop: std.sync.Atomic.new(false), done: std.sync.Atomic.new(false), total: std.sync.Atomic.new(0u64),
+        processed: std.sync.Atomic.new(0u64), changed: std.sync.Atomic.new(0u64), removed: std.sync.Atomic.new(0u64),
+        failed: std.sync.Atomic.new(0u64),
+    }
+}
+
+pub linear struct Scan { pr: std.sync.Shared<Progress>, th: std.sys.Thread<()> }
+
+struct File { path: str, mtime: i64, size: i64, id: i64 = 0 }
+
+/// The files to read, and which is next.
+struct Reading { todo: Vec<File>, next: std.sync.Atomic<u64> }
+
+struct Read { i: u64, tags: Option<Tags> }
+
+linear struct Job { pr: std.sync.Shared<Progress>, db: str, roots: Vec<str> }
+linear struct Reader { pr: std.sync.Shared<Progress>, rd: std.sync.Shared<Reading>, out: std.sync.Sink<Read> }
+
+fn seconds(t: std.time.Timestamp) -> i64 { (if t.ns < 0 { t.ns - 999999999 } else { t.ns }) / 1000000000 }
+
+fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?) } catch { std.sys.IoError { .. } => Option.None }
+}
+
+/// up: the directories above the one being walked, so a link back up the tree isn't followed round.
+fn walk(mut out: Vec<File>, dir: str, mut up: Vec<(u64, u64)>) needs { std.sys.Fs } {
+    if up.len() > 40 { return }
+    let .Some(ds) = stat_of(dir) else { return }
+    for a in up { if a.0 == ds.dev && a.1 == ds.inode { return } }
+    up.push((ds.dev, ds.inode))
+    // the directory says what most entries are, so only audio files and links need a stat
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if e.name.starts_with(".") || (e.kind is .File && !is_audio(e.name)) { continue }
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            walk(mut out, path, mut up)
+            continue
+        }
+        let .Some(s) = stat_of(path) else { continue }
+        if s.kind is .Dir {
+            walk(mut out, path, mut up)
+        } else if s.kind is .File && is_audio(e.name) {
+            out.push(File { path: move path, mtime: seconds(s.modified), size: s.len.to_i64() })
+        }
+    }
+    let _ = up.pop() ?? (0, 0)
+}
+
+/// Whether path is under the folder dir.
+pub fn under(dir: str, path: str) -> bool {
+    let b: [u8] = path
+    path.starts_with(dir) && b.len() > dir.len() && b[dir.len()] == '/'
+}
+
+fn read_run(move r: Reader) needs { Px, Av } {
+    let n = r.rd.with { x => x.todo.len() }
+    while true {
+        let stop = r.pr.with { p => p.stop.load(RELAXED) }
+        if stop { break }
+        let i = r.rd.with { x => x.next.fetch_add(1, RELAXED) }
+        if i >= n { break }
+        let path = r.rd.with { x => x.todo[i].path.clone() }
+        let _ = r.out.send(Read { i, tags: read_tags(path) })
+    }
+    let Reader { pr, rd, out } = move r
+    std.sync.Shared.release(move pr)
+    std.sync.Shared.release(move rd)
+    std.sync.Sink.release(move out)
+}
+
+const INSERT: str = "INSERT INTO tracks(path, mtime, size, title, artist, album, albumartist, track, disc, year, duration) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(path) DO UPDATE SET mtime=?2, size=?3, title=?4, artist=?5, album=?6, albumartist=?7, track=?8, disc=?9, year=?10, duration=?11, rg_track=NULL, rg_album=NULL, rg_tpeak=NULL, rg_apeak=NULL, rg_src=NULL"
+
+fn drop_row(db: Db, del: Stmt, id: i64, pr: Progress) needs { Sql } {
+    del.bind_i64(1, id)
+    if del.step() == DONE { let _ = pr.removed.fetch_add(db.changes().to_u64(), RELAXED) }
+    del.reset()
+}
+
+/// Writes what was read of one file.
+fn store(db: Db, ins: Stmt, del: Stmt, f: File, tags: Option<Tags>, pr: Progress) needs { Sql } {
+    if tags is .Some(t) {
+        ins.bind_text(1, f.path)
+        ins.bind_i64(2, f.mtime)
+        ins.bind_i64(3, f.size)
+        ins.bind_text(4, t.title)
+        ins.bind_opt(5, t.artist)
+        ins.bind_opt(6, t.album)
+        ins.bind_opt(7, t.albumartist)
+        ins.bind_i64(8, t.track.to_i64())
+        ins.bind_i64(9, t.disc.to_i64())
+        ins.bind_i64(10, t.year.to_i64())
+        ins.bind_f64(11, .Some(t.duration))
+        let _ = ins.step()
+        ins.reset()
+        let _ = pr.changed.fetch_add(1, RELAXED)
+    } else {
+        // changed into something unreadable
+        if f.id != 0 { drop_row(db, del, f.id, pr) }
+        let _ = pr.failed.fetch_add(1, RELAXED)
+    }
+    let _ = pr.processed.fetch_add(1, RELAXED)
+}
+
+fn scan_all(j: Job) needs { Px, Av, Sql, std.sys.Fs, std.sys.Threads } {
+    let .Some(db) = Db.open(j.db) else { return }
+    defer db.close()
+    let files: Vec<File> = []
+    let missing: Vec<str> = []
+    for r in j.roots {
+        if stat_of(r) is .Some(s) {
+            if s.kind is .Dir {
+                let up: Vec<(u64, u64)> = []
+                walk(mut files, r, mut up)
+            }
+        } else {
+            missing.push(r.clone())
+        }
+    }
+    files.sort_by { a, b => bytecmp(a.path, b.path) }
+    files.dedup_by { a, b => a.path == b.path }
+    j.pr.with { p => p.total.store(files.len(), RELAXED) }
+
+    // The files against the rows, both in path order: unchanged files need nothing, the rest get read,
+    // and rows whose file is gone go.
+    let todo: Vec<File> = []
+    let gone: Vec<i64> = []
+    {
+        let all = db.prepare("SELECT id, path, mtime, size FROM tracks ORDER BY path")
+        defer all.finish()
+        if !all.ok() { return }
+        let last = all.step()
+        let known = if last == ROW { all.text(1) } else { "" }
+        let i: u64 = 0
+        while i < files.len() || last == ROW {
+            let c: std.Ordering = if last != ROW { .Less } else if i == files.len() { .Greater } else { bytecmp(files[i].path, known) }
+            if c is .Greater {
+                // tracks under a folder that isn't there (an unmounted drive, say) stay until it is back
+                if !(missing.any { r => under(r, known) }) { gone.push(all.i64(0)) }
+            } else {
+                if c is .Equal && all.i64(2) == files[i].mtime && all.i64(3) == files[i].size {
+                    let _ = j.pr.with { p => p.processed.fetch_add(1, RELAXED) }
+                } else {
+                    let f = files[i].clone()
+                    f.id = if c is .Equal { all.i64(0) } else { 0 }
+                    todo.push(move f)
+                }
+                i += 1
+            }
+            if !(c is .Less) {
+                last = all.step()
+                known = if last == ROW { all.text(1) } else { "" }
+            }
+        }
+        // a read that failed midway must not look like files without rows, or rows without files
+        if last != DONE { return }
+    }
+    let ins = db.prepare(INSERT)
+    defer ins.finish()
+    let del = db.prepare("DELETE FROM tracks WHERE id=?")
+    defer del.finish()
+    if !ins.ok() || !del.ok() { return }
+
+    let n = std.num.min(workers(), todo.len())
+    let ch = std.sync.Channel.unbounded<Read>()
+    let rd = std.sync.Shared.new(Reading { todo: move todo, next: std.sync.Atomic.new(0u64) })
+    let threads = Vec.new_linear<std.sys.Thread<()>>()
+    {
+        let out = ch.sink()
+        for _ in 0..n {
+            match move std.sys.Thread.spawn(Reader { pr: j.pr.share(), rd: rd.share(), out: out.share() }, { move r => read_run(move r) }) {
+                .Ok(t) => threads.push_linear(move t),
+                .Err(e) => {
+                    let std.sys.Thread.SpawnError { arg, error: _ } = move e
+                    let Reader { pr, rd: mine, out: sink } = move arg
+                    std.sync.Shared.release(move pr)
+                    std.sync.Shared.release(move mine)
+                    std.sync.Sink.release(move sink)
+                }
+            }
+        }
+        std.sync.Sink.release(move out)
+    }
+    // write what has been read, as it comes, in short transactions
+    while true {
+        let first = ch.recv() catch { std.sync.ChannelClosed => break }
+        let batch: Vec<Read> = [move first]
+        let _ = ch.drain(mut batch)
+        let _ = db.exec("BEGIN")
+        for r in batch {
+            let f = rd.with { x => x.todo[r.i].clone() }
+            j.pr.with { p => store(db, ins, del, f, r.tags, p) }
+        }
+        let _ = db.exec("COMMIT")
+    }
+    threads.drain_with { move t => std.sys.Thread.join(move t) }
+    std.sync.Channel.release(move ch)
+    std.sync.Shared.release(move rd)
+    let _ = db.exec("BEGIN")
+    for id in gone { j.pr.with { p => drop_row(db, del, id, p) } }
+    let _ = db.exec("COMMIT")
+}
+
+pub fn Scan.start(db: str, roots: [str]) -> Option<Scan> needs { Px, Av, Sql, std.sys.Fs, std.sys.Threads } {
+    let pr = std.sync.Shared.new(Progress.new())
+    let job = Job { pr: pr.share(), db: db.clone(), roots: [r.clone() for r in roots] }
+    match move std.sys.Thread.spawn(move job, { move j =>
+        scan_all(j)
+        let Job { pr, db: _, roots: _ } = move j
+        pr.with { p => p.done.store(true, .Release) }
+        std.sync.Shared.release(move pr)
+    }) {
+        .Ok(th) => .Some(Scan { pr: move pr, th: move th }),
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error: _ } = move e
+            let Job { pr: mine, db: _, roots: _ } = move arg
+            std.sync.Shared.release(move mine)
+            std.sync.Shared.release(move pr)
+            .None
+        }
+    }
+}
+
+pub fn Scan.done(s: Scan) -> bool { s.pr.with { p => p.done.load(.Acquire) } }
+/// How many files it has been through, and of how many.
+pub fn Scan.progress(s: Scan) -> (u64, u64) { s.pr.with { p => (p.processed.load(RELAXED), p.total.load(RELAXED)) } }
+
+/// Stops it if it is still going; what it has read so far is kept. How many files were new or changed,
+/// removed, and unreadable.
+pub fn Scan.finish(move s: Scan) -> (u64, u64, u64) {
+    let Scan { pr, th } = move s
+    pr.with { p => p.stop.store(true, RELAXED) }
+    std.sys.Thread.join(move th)
+    let r = pr.with { p => (p.changed.load(RELAXED), p.removed.load(RELAXED), p.failed.load(RELAXED)) }
+    std.sync.Shared.release(move pr)
+    r
+}

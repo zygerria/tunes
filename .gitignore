@@ -1,0 +1,13 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/tunes
+/tunes.fifo
+/library.db*
+/offsets.blood*
+/tools/offsets

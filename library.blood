@@ -1,0 +1,246 @@
+/// The library in memory: tracks sorted by artist, album, disc and number, and the albums and artists
+/// they make up.
+namespace tunes
+
+/// ReplayGain: track and album gain in dB, peaks linear, .None where not known.
+@derive(Copy)
+pub struct Gains {
+    tgain: Option<f64> = .None,
+    tpeak: Option<f64> = .None,
+    again: Option<f64> = .None,
+    apeak: Option<f64> = .None,
+}
+
+/// Artist and album names are indexes into Library.names, each name kept once.
+pub struct Track {
+    id: i64,
+    path: str,
+    title: str,
+    artist: u64,
+    album: u64,
+    /// what it is sorted and shown under: the album artist, else the artist, else "Unknown Artist"
+    group: u64,
+    galbum: u64,
+    track: i32,
+    disc: i32,
+    year: i32,
+    duration: f64,
+    alb: u64 = 0,
+    rg: Gains,
+}
+
+/// Its tracks are a run of the library's.
+pub struct Album {
+    name: u64,
+    artist: u64,
+    year: i32 = 0,
+    duration: f64 = 0.0,
+    first: u64,
+    ntracks: u64 = 0,
+    gain: Option<f64> = .None,
+    peak: Option<f64> = .None,
+    /// highest id of its tracks: ids go up as tracks are added
+    added: i64 = 0,
+}
+
+pub struct Artist {
+    name: u64,
+    albums: Vec<u64> = [],
+    ntracks: u64 = 0,
+    added: i64 = 0,
+}
+
+pub struct Library {
+    names: Vec<str> = [],
+    tracks: Vec<Track> = [],
+    albums: Vec<Album> = [],
+    artists: Vec<Artist> = [],
+    /// track indexes in id order, for Library.find
+    byid: Vec<u64> = [],
+}
+
+pub fn Library.artist_of(l: Library, t: Track) -> view str { l.names[t.artist] }
+pub fn Library.album_of(l: Library, t: Track) -> view str { l.names[t.album] }
+
+/// strcasecmp: ASCII letters alike, the rest by their bytes.
+pub fn casecmp(a: str, b: str) -> std.Ordering {
+    let x: [u8] = a
+    let y: [u8] = b
+    let n = std.num.min(x.len(), y.len())
+    for i in 0..n {
+        let p = std.text.ascii_lower(x[i])
+        let q = std.text.ascii_lower(y[i])
+        if p != q { return p.cmp(q) }
+    }
+    x.len().cmp(y.len())
+}
+pub fn bytecmp(a: str, b: str) -> std.Ordering { std.bytes.cmp(a, b) }
+
+fn intern(mut names: Vec<str>, mut seen: Map<str, u64>, s: str) -> u64 {
+    if seen.get_view_str(s) is .Some(i) { return i }
+    let i = names.len()
+    names.push(s.clone())
+    let _ = seen.put(s.clone(), i)
+    i
+}
+
+pub fn Library.load(path: str) -> Library needs { Sql, Px } {
+    let lib = Library {}
+    let .Some(db) = Db.open(path) else { return lib }
+    defer db.close()
+    let names: Vec<str> = []
+    let tracks: Vec<Track> = []
+    let seen: Map<str, u64> = Map.new()
+    {
+        // in id order, which is how they're stored, so byid comes out of the sort below
+        let st = db.prepare("SELECT id, path, title, artist, album, albumartist, track, disc, year, duration, rg_track, rg_tpeak, rg_album, rg_apeak FROM tracks ORDER BY id")
+        defer st.finish()
+        while st.step() == ROW {
+            let artist = intern(mut names, mut seen, st.text(3))
+            let album = intern(mut names, mut seen, st.text(4))
+            let aa = intern(mut names, mut seen, st.text(5))
+            let group = if names[aa].len() > 0 { aa } else if names[artist].len() > 0 { artist } else {
+                intern(mut names, mut seen, "Unknown Artist")
+            }
+            let galbum = if names[album].len() > 0 { album } else { intern(mut names, mut seen, "Unknown Album") }
+            tracks.push(Track {
+                id: st.i64(0), path: st.text(1), title: st.text(2), artist, album, group, galbum,
+                track: st.i64(6).to_i32(), disc: st.i64(7).to_i32(), year: st.i64(8).to_i32(), duration: st.f64(9),
+                rg: Gains { tgain: st.f64_opt(10), tpeak: st.f64_opt(11), again: st.f64_opt(12), apeak: st.f64_opt(13) },
+            })
+        }
+    }
+
+    // each name's place in name order, so most comparisons below are of numbers
+    let order = [i for i in 0..names.len()]
+    order.sort_by { a, b => casecmp(names[a], names[b]).then(bytecmp(names[a], names[b])) }
+    let rank = Vec.filled<u64>(names.len(), 0)
+    for i in 0..order.len() { rank[order[i]] = i }
+
+    let keys = [i for i in 0..tracks.len()]
+    keys.sort_by { a, b =>
+        let s = tracks[a]
+        let t = tracks[b]
+        rank[s.group].cmp(rank[t.group]).then(rank[s.galbum].cmp(rank[t.galbum])).then(s.disc.cmp(t.disc))
+            .then(s.track.cmp(t.track)).then(casecmp(s.title, t.title)).then(bytecmp(s.path, t.path))
+    }
+    let byid = Vec.filled<u64>(keys.len(), 0)
+    let sorted: Vec<Track> = Vec.with_capacity(keys.len())
+    let from: Vec<Option<Track>> = Vec.with_capacity(keys.len())
+    for t in move tracks { from.push(.Some(move t)) }
+    for i in 0..keys.len() {
+        byid[keys[i]] = i
+        let taken = std.Vec.replace(mut from, keys[i], .None) ?? .None
+        if move taken is .Some(t) { sorted.push(move t) }
+    }
+
+    let albums: Vec<Album> = []
+    let artists: Vec<Artist> = []
+    for i in 0..sorted.len() {
+        let group = sorted[i].group
+        let galbum = sorted[i].galbum
+        let id = sorted[i].id
+        let year = sorted[i].year
+        if artists.len() == 0 || artists[artists.len() - 1].name != group { artists.push(Artist { name: group }) }
+        let ar = artists.len() - 1
+        if albums.len() == 0 || albums[albums.len() - 1].name != galbum || albums[albums.len() - 1].artist != group {
+            artists[ar].albums.push(albums.len())
+            albums.push(Album { name: galbum, artist: group, first: i })
+        }
+        let al = albums.len() - 1
+        sorted[i].alb = al
+        albums[al].added = std.num.max(albums[al].added, id)
+        artists[ar].added = std.num.max(artists[ar].added, id)
+        albums[al].ntracks += 1
+        albums[al].duration += sorted[i].duration
+        if year != 0 && (albums[al].year == 0 || year < albums[al].year) { albums[al].year = year }
+        artists[ar].ntracks += 1
+    }
+    for ar in mut artists {
+        ar.albums.sort_by { a, b =>
+            let x = albums[a]
+            let y = albums[b]
+            if x.year != y.year {
+                // no year sorts last
+                if x.year == 0 { return .Greater }
+                if y.year == 0 { return .Less }
+                return x.year.cmp(y.year)
+            }
+            casecmp(names[x.name], names[y.name])
+        }
+    }
+    lib = Library { names: move names, tracks: move sorted, albums: move albums, artists: move artists, byid: move byid }
+    for i in 0..lib.albums.len() { lib.album_gain(i) }
+    lib
+}
+
+/// Album gain and peak: from the album tags when every track has them, else from the tracks' loudness,
+/// averaged as power and weighted by duration (close to measuring the album as one).
+fn Library.album_gain(mut l: Library, a: u64) {
+    let first = l.albums[a].first
+    let n = l.albums[a].ntracks
+    let gain: Option<f64> = .None
+    let peak: Option<f64> = .None
+    let pk = 0.0
+    let tagged = true
+    let peaks = true
+    for i in first..first + n {
+        tagged = tagged && l.tracks[i].rg.again is .Some(_)
+        if l.tracks[i].rg.apeak is .Some(p) { pk = std.f64.max(pk, p) } else { peaks = false }
+    }
+    if tagged && n > 0 {
+        gain = l.tracks[first].rg.again
+        if peaks { peak = .Some(pk) }
+    }
+    if peak is .None {
+        let e = 0.0
+        let d = 0.0
+        pk = 0.0
+        peaks = true
+        for i in first..first + n {
+            let t = l.tracks[i]
+            let w = if t.duration > 0.0 { t.duration } else { 1.0 }
+            if t.rg.tgain is .Some(g) {
+                e += w * std.f64.pow(10.0, (-18.0 - g) / 10.0)
+                d += w
+                if t.rg.tpeak is .Some(p) { pk = std.f64.max(pk, p) } else { peaks = false }
+            }
+        }
+        if d > 0.0 {
+            if gain is .None { gain = .Some(-18.0 - 10.0 * std.f64.log10(e / d)) }
+            if peaks { peak = .Some(pk) }
+        }
+    }
+    l.albums[a].gain = gain
+    l.albums[a].peak = peak
+}
+
+/// Index of the track with this id.
+pub fn Library.find(l: Library, id: i64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = l.byid.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let i = l.byid[mid]
+        let m = l.tracks[i].id
+        if m == id { return .Some(i) }
+        if m < id { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+/// Gives the tracks the loudness found since the last call, and their albums theirs again.
+pub fn Library.take_loudness(mut l: Library, found: [Loudness]) {
+    for f in found {
+        if l.find(f.id) is .Some(k) {
+            if l.tracks[k].path == f.path {
+                l.tracks[k].rg = f.rg
+                let a = l.tracks[k].alb
+                l.album_gain(a)
+            }
+        }
+    }
+}
+
+/// A track's loudness, found by the analysis and waiting for Library.take_loudness.
+pub struct Loudness { id: i64, path: str, rg: Gains }

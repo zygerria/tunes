@@ -1,0 +1,377 @@
+/// Covers as the interface needs them: as cells, as files for ueberzugpp, and the colour they give.
+namespace tunes
+
+const CW: u64 = 4
+const CH: u64 = 8
+const NCELLS: u64 = 32 // CW * CH, pixels under one cell
+const NARTS: u64 = 8
+const NFILES: u64 = 8
+const NCOLORS: u64 = 64
+
+struct Symbol { mask: u32, sym: str }
+
+/// One cell of a cover: the symbol's index in Covers.symbols, and its colours.
+@derive(Copy)
+struct ArtCell { sym: u8, fg: u32, bg: u32 }
+
+/// A cover laid out for a box of maxcols x maxrows cells, in which it takes w x h; 0 when it has none.
+/// Its cells are made the first time they are drawn.
+pub struct Art { path: str = "", maxcols: i64 = 0, maxrows: i64 = 0, w: i64 = 0, h: i64 = 0, cells: Vec<ArtCell> = [], stamp: u64 = 0 }
+
+/// The cover as an image file no bigger than w x h pixels; tmp when it is a copy to delete.
+struct ArtFile { path: str = "", w: i32 = 0, h: i32 = 0, file: str = "", tmp: bool = false }
+
+pub struct Covers {
+    symbols: Vec<Symbol>,
+    /// sRGB level to linear light, and linear light (12 bit) to sRGB level
+    lin: Vec<f32>,
+    srgb: Vec<u8>,
+    arts: Vec<Art>,
+    clock: u64 = 0,
+    files: Vec<ArtFile>,
+    file_next: u64 = 0,
+    colors: Vec<(str, u32)> = [],
+    color_next: u64 = 0,
+    /// The one decoded cover kept, and whose it is. Only needed while cells, colours and files are made:
+    /// Covers.release lets go of it once a frame is drawn. 0 when it couldn't be decoded.
+    frame: u64 = 0,
+    frame_path: str = "",
+    tmproot: str,
+    tmpdir: str = "",
+}
+
+fn rect(x0: u64, y0: u64, x1: u64, y1: u64) -> u32 {
+    let m: u32 = 0
+    for y in y0..y1 { for x in x0..x1 { m = m | (1u32 << (y * CW + x).to_u32()) } }
+    m
+}
+
+/// Half blocks are in nearly every font. The eighths and quadrants are missing from many (Liberation
+/// Mono has none), and a terminal then draws the font's missing-glyph box in their place, so they are
+/// only used with TUNES_GLYPHS=all, for a terminal that draws block elements itself or a font that has
+/// them all.
+fn block_symbols(all: bool) -> Vec<Symbol> {
+    let o: Vec<Symbol> = [
+        Symbol { mask: 0, sym: " " },
+        Symbol { mask: rect(0, CH / 2, CW, CH), sym: "▄" },
+        Symbol { mask: rect(0, 0, CW / 2, CH), sym: "▌" },
+    ]
+    if !all { return o }
+    for k in 1u64..8 { if k != 4 { o.push(Symbol { mask: rect(0, CH - k, CW, CH), sym: EIGHTHS[k - 1].clone() }) } }
+    o.push(Symbol { mask: rect(0, 0, 1, CH), sym: "▎" })
+    o.push(Symbol { mask: rect(0, 0, 3, CH), sym: "▊" })
+    let ul = rect(0, 0, 2, 4)
+    let ur = rect(2, 0, 4, 4)
+    let ll = rect(0, 4, 2, 8)
+    let lr = rect(2, 4, 4, 8)
+    for q in [(ul, "▘"), (ur, "▝"), (ll, "▖"), (lr, "▗"), (ul | lr, "▚"), (ur | ll, "▞"), (ul | ll | lr, "▙"), (ul | ur | ll, "▛"), (ul | ur | lr, "▜"), (ur | ll | lr, "▟")] {
+        o.push(Symbol { mask: q.0, sym: q.1.clone() })
+    }
+    o
+}
+
+fn to_linear(i: u64) -> f32 {
+    let v = i.to_f64() / 255.0
+    (if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }).to_f32()
+}
+fn to_srgb(i: u64) -> u8 {
+    let v = i.to_f64() / 4095.0
+    (255.0 * (if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }) + 0.5).to_u8()
+}
+
+pub fn Covers.new() -> Covers needs { std.sys.Env } {
+    let t = std.sys.Env.var("TMPDIR") ?? ""
+    Covers {
+        symbols: block_symbols((std.sys.Env.var("TUNES_GLYPHS") ?? "") == "all"),
+        lin: [to_linear(i) for i in 0u64..256],
+        srgb: [to_srgb(i) for i in 0u64..4096],
+        arts: [Art {} for _ in 0..NARTS],
+        files: [ArtFile {} for _ in 0..NFILES],
+        tmproot: if t.len() > 0 { t } else { "/tmp" },
+    }
+}
+
+fn enc(srgb: [u8], v: f32) -> u8 { srgb[(v * 4095.0 + 0.5).to_u64()] }
+
+fn mean(srgb: [u8], sum: [f32; 3], n: u64) -> u32 {
+    let k = n.to_f32()
+    col_rgb(enc(srgb, sum[0] / k).to_u32(), enc(srgb, sum[1] / k).to_u32(), enc(srgb, sum[2] / k).to_u32())
+}
+
+/// One cell from the CW x CH pixels at (cx, cy) of img, pw wide, in linear light. The split is judged on
+/// sRGB levels, which follow perceived difference; each side's colour is its mean in linear light, which
+/// is what the eye averages (an sRGB mean darkens fine detail).
+fn cell_of(c: Covers, img: [f32], pw: u64, cx: u64, cy: u64) -> ArtCell {
+    let lpx: [[f32; 3]; 32] = [[0.0; 3]; 32]
+    let px: [[i64; 3]; 32] = [[0; 3]; 32]
+    let tot: [i64; 3] = [0; 3]
+    for y in 0..CH {
+        for x in 0..CW {
+            let at = ((cy * CH + y) * pw + cx * CW + x) * 3
+            for k in 0u64..3 {
+                let v = img[at + k]
+                lpx[y * CW + x][k] = v
+                px[y * CW + x][k] = enc(c.srgb, v).to_i64()
+                tot[k] += px[y * CW + x][k]
+            }
+        }
+    }
+    let best = -1.0
+    let pick: u64 = 0
+    for s in 0..c.symbols.len() {
+        let m = c.symbols[s].mask
+        let s1: [i64; 3] = [0; 3]
+        let n1: i64 = 0
+        for i in 0..NCELLS {
+            if (m & (1u32 << i.to_u32())) == 0 { continue }
+            n1 += 1
+            for k in 0u64..3 { s1[k] += px[i][k] }
+        }
+        let score = 0.0
+        for k in 0u64..3 {
+            let a = s1[k].to_f64()
+            let b = (tot[k] - s1[k]).to_f64()
+            if n1 > 0 { score += a * a / n1.to_f64() }
+            if n1 < 32 { score += b * b / (32 - n1).to_f64() }
+        }
+        if score > best + 1e-6 {
+            best = score
+            pick = s
+        }
+    }
+    let on: [f32; 3] = [0.0; 3]
+    let under_: [f32; 3] = [0.0; 3]
+    let nf: u64 = 0
+    let m = c.symbols[pick].mask
+    for i in 0..NCELLS {
+        let lit = (m & (1u32 << i.to_u32())) != 0
+        if lit { nf += 1 }
+        for k in 0u64..3 { if lit { on[k] += lpx[i][k] } else { under_[k] += lpx[i][k] } }
+    }
+    if nf == 0 {
+        let all = mean(c.srgb, under_, NCELLS)
+        return ArtCell { sym: pick.to_u8(), fg: all, bg: all }
+    }
+    let fg = mean(c.srgb, on, nf)
+    ArtCell { sym: pick.to_u8(), fg, bg: if nf < NCELLS { mean(c.srgb, under_, NCELLS - nf) } else { fg } }
+}
+
+/// Downscale in linear light: swscale averages sRGB levels, which darkens fine detail, so it only takes
+/// the frame to k times the target size and the k x k boxes are averaged here. Empty when it can't.
+fn scale_linear(lin: [f32], fr: u64, pw: i32, ph: i32) -> Vec<f32> needs { Px, Av } {
+    let (fw, fh) = frame_size(fr)
+    let k = std.num.clamp(std.num.min(fw / pw, fh / ph), 1, 4)
+    let big = scale(fr, pw * k, ph * k)
+    if big == 0 { return [] }
+    let rgb = frame_rgb(big)
+    Av.frame_free(mut big)
+    let w = pw.to_u64()
+    let kk = k.to_u64()
+    let img = Vec.filled<f32>(w * ph.to_u64() * 3, 0.0)
+    let at: u64 = 0
+    for y in 0..ph.to_u64() * kk {
+        for x in 0..w * kk {
+            let to = ((y / kk) * w + x / kk) * 3
+            for c in 0u64..3 { img[to + c] += lin[rgb[at + c].to_u64()] }
+            at += 3
+        }
+    }
+    let n = (kk * kk).to_f32()
+    for v in mut img { v = v / n }
+    img
+}
+
+/// The colour that stands for a picture: the most common one, leaning to saturated and away from black.
+fn dominant(rgb: [u8]) -> u32 {
+    let cnt = Vec.filled<i64>(512, 0)
+    let sum = Vec.filled<i64>(1536, 0)
+    for i in 0..rgb.len() / 3 {
+        let k = ((rgb[i * 3].to_u64() >> 5) << 6) | ((rgb[i * 3 + 1].to_u64() >> 5) << 3) | (rgb[i * 3 + 2].to_u64() >> 5)
+        cnt[k] += 1
+        for c in 0u64..3 { sum[k * 3 + c] += rgb[i * 3 + c].to_i64() }
+    }
+    let best = -1.0
+    let color: u32 = 0
+    for k in 0u64..512 {
+        if cnt[k] == 0 { continue }
+        let r = sum[k * 3] / cnt[k]
+        let g = sum[k * 3 + 1] / cnt[k]
+        let b = sum[k * 3 + 2] / cnt[k]
+        let mx = std.num.max(r, std.num.max(g, b))
+        let mn = std.num.min(r, std.num.min(g, b))
+        let sat = if mx > 0 { (mx - mn).to_f64() / mx.to_f64() } else { 0.0 }
+        let score = cnt[k].to_f64() * (0.12 + sat) * (if mx.to_f64() / 255.0 < 0.15 { 0.25 } else { 1.0 })
+        if score > best {
+            best = score
+            color = col_rgb(r.to_u32(), g.to_u32(), b.to_u32())
+        }
+    }
+    color
+}
+
+fn Covers.color_at(c: Covers, path: str) -> Option<u64> { c.colors.find_index({ x => x.0 == path }) }
+
+fn Covers.remember(mut c: Covers, path: str, color: u32) {
+    if c.color_at(path) is .Some(i) {
+        c.colors[i].1 = color
+    } else if c.colors.len() < NCOLORS {
+        c.colors.push((path.clone(), color))
+    } else {
+        c.colors[c.color_next] = (path.clone(), color)
+        c.color_next = (c.color_next + 1) % NCOLORS
+    }
+}
+
+/// tunes run again as its own cover helper, what it wrote to its stdout, up to max bytes.
+fn helper(move args: Vec<str>, max: u64) -> Vec<u8> needs { Px, std.sys.Fs } {
+    let argv: Vec<str> = ["tunes", "--art"]
+    for a in args { argv.push(a.clone()) }
+    let out = Child { argv, exe: "/proc/self/exe" }.output(max)
+    if move out is .Some(o) { o.0.clone() } else { [] }
+}
+
+fn load_thumb(path: str) -> u64 needs { Px, Av, std.sys.Fs } {
+    let side = THUMB.to_u64()
+    let b = helper(["thumb", path.clone()], 8 + side * side * 3)
+    if b.len() < 8 { return 0 }
+    let w = std.bytes.load_u32_le(b, 0).to_u64()
+    let h = std.bytes.load_u32_le(b, 4).to_u64()
+    if w == 0 || w > side || h == 0 || h > side || b.len() != 8 + w * h * 3 { return 0 }
+    frame_from(b[8..], w.to_i32(), h.to_i32())
+}
+
+/// path's cover, decoded; 0 for none.
+fn Covers.load(mut c: Covers, path: str) -> u64 needs { Px, Av, std.sys.Fs } {
+    if c.frame_path == path { return c.frame }
+    Av.frame_free(mut c.frame)
+    c.frame = load_thumb(path)
+    c.frame_path = path.clone()
+    if c.frame == 0 { c.remember(path, 0) }
+    c.frame
+}
+
+/// Lets go of the decoded cover.
+pub fn Covers.release(mut c: Covers) needs { Px, Av } {
+    if c.frame_path.len() == 0 { return }
+    Av.frame_free(mut c.frame)
+    c.frame = 0
+    c.frame_path = ""
+    let _ = Px.malloc_trim(size(0))
+}
+
+fn fit(n: i32, s: f64, cell: f64, most: i64) -> i64 { std.num.clamp((n.to_f64() * s / cell + 0.5).to_i64(), 1, most) }
+
+/// path's cover for a box of cols x rows cells: its index in arts, .None when it has none.
+pub fn Covers.get(mut c: Covers, path: str, cols: i64, rows: i64) -> Option<u64> needs { Px, Av, std.sys.Fs } {
+    if cols < 1 || rows < 1 { return .None }
+    c.clock += 1
+    let slot: u64 = 0
+    for i in 0..NARTS {
+        if c.arts[i].maxcols == cols && c.arts[i].maxrows == rows && c.arts[i].path == path {
+            c.arts[i].stamp = c.clock
+            return if c.arts[i].w > 0 { .Some(i) } else { .None }
+        }
+        if c.arts[i].stamp < c.arts[slot].stamp { slot = i }
+    }
+    let a = Art { path: path.clone(), maxcols: cols, maxrows: rows, stamp: c.clock }
+    let (fw, fh) = frame_size(c.load(path))
+    if fw > 0 && fh > 0 {
+        let s = std.f64.min((cols * 4).to_f64() / fw.to_f64(), (rows * 8).to_f64() / fh.to_f64())
+        a.w = fit(fw, s, 4.0, cols)
+        a.h = fit(fh, s, 8.0, rows)
+    }
+    c.arts[slot] = move a
+    if c.arts[slot].w > 0 { .Some(slot) } else { .None }
+}
+
+/// Makes art i's cells if they aren't yet; whether it has them. Its w and h are 0 after when it can't.
+pub fn Covers.make_cells(mut c: Covers, i: u64) -> bool needs { Px, Av, std.sys.Fs } {
+    if c.arts[i].cells.len() > 0 { return true }
+    if c.arts[i].w == 0 { return false }
+    let path = c.arts[i].path.clone()
+    let w = c.arts[i].w.to_u64()
+    let h = c.arts[i].h.to_u64()
+    let fr = c.load(path)
+    let img: Vec<f32> = if fr != 0 { scale_linear(c.lin, fr, (w * CW).to_i32(), (h * CH).to_i32()) } else { [] }
+    if img.len() == 0 {
+        c.arts[i].w = 0
+        c.arts[i].h = 0
+        return false
+    }
+    let cells = Vec.with_capacity<ArtCell>(w * h)
+    for y in 0..h { for x in 0..w { cells.push(cell_of(c, img, w * CW, x, y)) } }
+    c.arts[i].cells = move cells
+    true
+}
+
+pub fn Covers.draw_cells(mut c: Covers, i: u64, mut scr: Screen, x: i64, y: i64) needs { Px, Av, std.sys.Fs } {
+    if !c.make_cells(i) { return }
+    let w = c.arts[i].w
+    for cy in 0..c.arts[i].h {
+        for cx in 0..w {
+            let cell = c.arts[i].cells[(cy * w + cx).to_u64()]
+            scr.sym(x + cx, y + cy, c.symbols[cell.sym.to_u64()].sym, cell.fg, cell.bg)
+        }
+    }
+}
+
+/// Whether drawing path's cover at this size, and taking its colour, needs no helper: all of it is cached.
+pub fn Covers.ready(c: Covers, mut u: Ueb, path: str, cols: i64, rows: i64) -> bool needs { Px } {
+    let .Some(i) = c.arts.find_index({ a => a.maxcols == cols && a.maxrows == rows && a.path == path }) else { return false }
+    if c.color_at(path) is .None { return false }
+    if c.arts[i].w == 0 { return true }
+    if !u.on() { return c.arts[i].cells.len() > 0 }
+    let (pw, ph) = u.box(c.arts[i].w, c.arts[i].h)
+    let .Some(f) = c.files.find_index({ f => f.w == pw && f.h == ph && f.path == path }) else { return false }
+    // no file: drawn as cells after all
+    c.files[f].file.len() > 0 || c.arts[i].cells.len() > 0
+}
+
+/// The colour of path's cover, 0 when it has none.
+pub fn Covers.color(mut c: Covers, path: str) -> u32 needs { Px, Av, std.sys.Fs } {
+    if c.color_at(path) is .Some(i) { return c.colors[i].1 }
+    let fr = c.load(path)
+    let color: u32 = 0
+    if fr != 0 {
+        let small = scale(fr, 48, 48)
+        if small != 0 { color = dominant(frame_rgb(small)) }
+        Av.frame_free(mut small)
+    }
+    c.remember(path, color)
+    color
+}
+
+fn quiet_remove(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+
+/// The cover as an image file for ueberzugpp, which keeps every image it is shown decoded for good: no
+/// bigger than the w x h pixels it will be drawn in (0 for any size). Only ever asked for the one cover
+/// on screen, so the oldest entry it drops is never that one. Empty when there is none.
+pub fn Covers.file(mut c: Covers, path: str, w: i32, h: i32) -> str needs { Px, std.sys.Fs } {
+    if c.files.find_index({ f => f.w == w && f.h == h && f.path == path }) is .Some(i) { return c.files[i].file.clone() }
+    if c.tmpdir.len() == 0 {
+        let t = cs("${c.tmproot}/tunes-XXXXXX")
+        if Px.mkdtemp(mut t) == 0 { return "" }
+        c.tmpdir = std.text.from_utf8_lossy(t[..t.len() - 1])
+    }
+    let res = std.text.from_utf8_lossy(helper(["file", path.clone(), "$w", "$h", c.tmpdir.clone()], 4095))
+    let file = if res.len() > 1 { res[1..].clone() } else { "" }
+    // an album's tracks share one cover: the same file, so ueberzugpp is not sent it again
+    if file.len() > 0 {
+        if c.files.find_index({ f => f.w == w && f.h == h && f.file == file }) is .Some(i) {
+            c.files[i].path = path.clone()
+            return file
+        }
+    }
+    let i = c.file_next
+    c.file_next = (i + 1) % NFILES
+    if c.files[i].tmp { quiet_remove(c.files[i].file) }
+    c.files[i] = ArtFile { path: path.clone(), w, h, file: file.clone(), tmp: res.starts_with("T") }
+    file
+}
+
+/// Takes the files it made off the disk.
+pub fn Covers.close(mut c: Covers) needs { Px, Av, std.sys.Fs } {
+    c.release()
+    for f in c.files { if f.tmp { quiet_remove(f.file) } }
+    if c.tmpdir.len() > 0 { let _ = Px.rmdir(cs(c.tmpdir)) }
+}

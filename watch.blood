@@ -1,0 +1,96 @@
+/// inotify on every directory under the music folders, so main can rescan when files change.
+namespace tunes
+
+/// CLOSE_WRITE MOVED_TO MOVED_FROM DELETE CREATE DELETE_SELF MOVE_SELF ONLYDIR
+const WATCH_MASK: u32 = 0x01000fc8
+const IN_CREATE: u32 = 0x100
+const IN_MOVED_TO: u32 = 0x80
+const IN_Q_OVERFLOW: u32 = 0x4000
+const IN_IGNORED: u32 = 0x8000
+const IN_ISDIR: u32 = 0x40000000
+const ENOSPC: i32 = 28
+
+pub struct Watch {
+    fd: i32 = -1,
+    /// inotify watches are per directory: its number and its path
+    dirs: Map<i32, str> = Map.new(),
+    /// out of watches: stop trying
+    full: bool = false,
+}
+
+pub fn Watch.start(mut w: Watch, roots: [str]) needs { Px, std.sys.Fs } {
+    w.stop()
+    w.full = false
+    w.fd = Px.inotify_init(0x80800) // NONBLOCK CLOEXEC
+    if w.fd < 0 { return }
+    for r in roots { w.add_tree(r) }
+}
+
+pub fn Watch.stop(mut w: Watch) needs { Px } {
+    w.dirs.clear()
+    if w.fd >= 0 { let _ = Px.close(w.fd) }
+    w.fd = -1
+}
+
+fn Watch.add_tree(mut w: Watch, path: str) needs { Px, std.sys.Fs } {
+    if w.full { return }
+    let wd = try { Px.inotify_add(w.fd, cs(path), WATCH_MASK)? } catch {
+        std.os.Errno { code } => {
+            if code == ENOSPC { w.full = true }
+            return
+        }
+    }
+    // the same directory gives the same number: one that moved just gets its path updated
+    let _ = w.dirs.put(wd, path.clone())
+    let entries = std.sys.Fs.list(path) ?? []
+    for e in entries {
+        if e.kind is .Dir && !e.name.starts_with(".") { w.add_tree("$path/${e.name}") }
+    }
+}
+
+/// Drains the queue; whether anything happened that a rescan could care about.
+pub fn Watch.read(mut w: Watch) -> bool needs { Px, std.sys.Fs } {
+    let changed = false
+    while w.fd >= 0 {
+        let .Some(b) = read_fd(w.fd, 16384) else { break }
+        if b.len() == 0 { break }
+        let r = std.bytes.Reader.new(b)
+        while r.remaining() >= 16 {
+            let wd = (r.u32_le() ?? 0).to_i32()
+            let mask = r.u32_le() ?? 0
+            let _ = r.skip(4)
+            let len = (r.u32_le() ?? 0).to_u64()
+            let raw = r.take(len) ?? []
+            let name = std.text.from_utf8_lossy(raw[0..raw.find_byte(0, raw.len(), 0)])
+            if (mask & IN_Q_OVERFLOW) != 0 {
+                changed = true
+                continue
+            }
+            // the directory is gone
+            if (mask & IN_IGNORED) != 0 {
+                let _ = w.dirs.take_or(wd, "")
+                continue
+            }
+            let isdir = (mask & IN_ISDIR) != 0
+            if isdir && (mask & (IN_CREATE | IN_MOVED_TO)) != 0 && name.len() > 0 {
+                if w.dirs.get_cloned(wd) is .Some(dir) { w.add_tree("$dir/$name") }
+            }
+            // a new file is news once written; a new directory may already hold files. Only audio
+            // counts: a database or cover written in a music folder must not set off scan after scan
+            if isdir || ((mask & IN_CREATE) == 0 && is_audio(name)) { changed = true }
+        }
+    }
+    changed
+}
+
+const EXTS: [str; 20] = [
+    "mp3", "flac", "m4a", "mp4", "aac", "ogg", "oga", "opus", "wav", "wv", "ape",
+    "aif", "aiff", "aifc", "wma", "alac", "mka", "dsf", "tta", "mpc",
+]
+pub fn is_audio(name: str) -> bool {
+    let dot = name.rfind(".") catch { std.NotFound => return false }
+    for e in EXTS {
+        if std.text.eq_ignore_ascii_case(name[dot + 1..], e) { return true }
+    }
+    false
+}

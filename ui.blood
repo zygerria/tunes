@@ -1,0 +1,793 @@
+/// Drawing the program's state: colours, lists, the three views and the boxes over them.
+namespace tunes
+
+const COVER_REST: i64 = 60 // ms the selection rests before its cover is decoded: more than a held key's 40 ms repeat
+const LY_GLIDE: f64 = 0.35 // s the lines take to move up to the next one
+const LY_LEAD: f64 = 0.05 // s the fill runs ahead, for the time the screen takes
+const RED: u32 = 0x01000001
+
+// ---- colours ----
+
+fn hue2rgb(p: f64, q: f64, h: f64) -> f64 {
+    let t = if h < 0.0 { h + 1.0 } else if h > 1.0 { h - 1.0 } else { h }
+    if t < 1.0 / 6.0 { return p + (q - p) * 6.0 * t }
+    if t < 0.5 { return q }
+    if t < 2.0 / 3.0 { return p + (q - p) * (2.0 / 3.0 - t) * 6.0 }
+    p
+}
+fn channels(c: u32) -> (f64, f64, f64) { (((c >> 16) & 255).to_f64() / 255.0, ((c >> 8) & 255).to_f64() / 255.0, (c & 255).to_f64() / 255.0) }
+fn channel_lum(v: f64) -> f64 { if v <= 0.03928 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) } }
+
+/// WCAG relative luminance of an RGB colour, and the contrast ratio of two luminances.
+pub fn rel_lum(c: u32) -> f64 {
+    let (r, g, b) = channels(c)
+    0.2126 * channel_lum(r) + 0.7152 * channel_lum(g) + 0.0722 * channel_lum(b)
+}
+pub fn ratio(a: f64, b: f64) -> f64 { (std.f64.max(a, b) + 0.05) / (std.f64.min(a, b) + 0.05) }
+fn is_rgb(c: u32) -> bool { (c >> 24) == 2 }
+
+/// c moved in lightness until it reads well on the background, whose luminance is bg_lum.
+pub fn readable(c: u32, dark: bool, bg_lum: f64) -> u32 {
+    let (r, g, b) = channels(c)
+    let mx = std.f64.max(r, std.f64.max(g, b))
+    let mn = std.f64.min(r, std.f64.min(g, b))
+    let l = (mx + mn) / 2.0
+    let h = 0.0
+    let s = 0.0
+    if mx != mn {
+        let d = mx - mn
+        s = if l > 0.5 { d / (2.0 - mx - mn) } else { d / (mx + mn) }
+        h = (if mx == r { (g - b) / d + if g < b { 6.0 } else { 0.0 } } else if mx == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 }) / 6.0
+    }
+    l = if dark { std.f64.clamp(l, 0.62, 0.82) } else { std.f64.clamp(l, 0.18, 0.38) }
+    if s > 0.08 && s < 0.5 { s = 0.5 }
+    // lightness alone lets blues and reds sit near 3:1 on black: step away from the background to 4.5:1
+    while true {
+        let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s }
+        let p = 2.0 * l - q
+        let out = col_rgb(
+            (hue2rgb(p, q, h + 1.0 / 3.0) * 255.0 + 0.5).to_u32(),
+            (hue2rgb(p, q, h) * 255.0 + 0.5).to_u32(),
+            (hue2rgb(p, q, h - 1.0 / 3.0) * 255.0 + 0.5).to_u32(),
+        )
+        if ratio(rel_lum(out), bg_lum) >= 4.5 || l < 0.03 || l > 0.97 { return out }
+        l += if dark { 0.02 } else { -0.02 }
+    }
+    c
+}
+
+/// Text on a row in colour c: black or white, whichever has the higher contrast on it. Pure, because
+/// with them one of the two is always at least 4.58:1; off-black and off-white fall to 4.15:1.
+fn contrast(c: u32) -> u32 {
+    let l = rel_lum(c)
+    if ratio(l, 0.0) >= ratio(l, 1.0) { col_rgb(0, 0, 0) } else { WHITE }
+}
+
+pub fn App.fallback(a: App) -> u32 { if a.bg_dark { WHITE } else { col_rgb(0, 0, 0) } }
+fn App.theme(mut a: App, t: u64) -> u32 needs { Px, Av, std.sys.Fs } {
+    let c = a.covers.color(a.lib.tracks[t].path)
+    if is_rgb(c) { readable(c, a.bg_dark, a.bg_lum) } else { a.fallback() }
+}
+
+// ---- rows and boxes ----
+
+@derive(Copy)
+struct Row { sel: bool = false, focused: bool = false, playing: bool = false, keep_case: bool = false }
+
+/// Foreground, background and attributes of a row.
+fn App.row_style(a: App, r: Row) -> (u32, u32, u8) {
+    let fg = if r.playing { a.play_accent } else { COL_DEFAULT }
+    let attr: u8 = if r.playing { AT_BOLD } else { 0 }
+    if r.sel && r.focused {
+        return if is_rgb(a.accent) { (contrast(a.accent), a.accent, attr) } else { (fg, COL_DEFAULT, attr | AT_REV) }
+    }
+    if r.sel { return (if r.playing { a.play_accent } else { a.accent }, COL_DEFAULT, attr | AT_BOLD) }
+    (fg, COL_DEFAULT, attr)
+}
+
+fn App.draw_row(mut a: App, x: i64, y: i64, w: i64, left: str, right: str, r: Row) needs { Px } {
+    if w <= 0 { return }
+    let (fg, bg, attr) = a.row_style(r)
+    a.scr.fill(x, y, w, fg, bg, attr)
+    // in the margin: the selection looks the same when its pane isn't focused
+    if r.playing { let _ = a.scr.put(x, y, 1, "♪", fg, bg, attr) }
+    let rw = text_width(right)
+    if rw + 6 > w { rw = 0 }
+    let _ = a.scr.putf(x + 1, y, w - 2 - if rw > 0 { rw + 2 } else { 0 }, left, fg, bg, attr | if r.keep_case { AT_CASE } else { 0 })
+    if rw > 0 { let _ = a.scr.put(x + w - 1 - rw, y, rw, right, fg, bg, if r.sel && r.focused { attr } else { attr | AT_DIM }) }
+}
+
+/// Text in a colour, cut to w with an ellipsis; the columns it took.
+fn App.text(mut a: App, x: i64, y: i64, w: i64, s: str, fg: u32, attr: u8) -> i64 needs { Px } { a.scr.putf(x, y, w, s, fg, COL_DEFAULT, attr) }
+fn App.dim(mut a: App, x: i64, y: i64, w: i64, s: str) needs { Px } { let _ = a.scr.putf(x, y, w, s, COL_DEFAULT, COL_DEFAULT, AT_DIM) }
+
+fn App.draw_box(mut a: App, x0: i64, y0: i64, w: i64, h: i64, color: u32, title: str) needs { Px } {
+    for y in 0..h {
+        let (l, r) = if y == 0 { ("╭", "╮") } else if y == h - 1 { ("╰", "╯") } else { ("│", "│") }
+        a.scr.fill(x0, y0 + y, w, COL_DEFAULT, COL_DEFAULT, 0)
+        let _ = a.scr.put(x0, y0 + y, 1, l, color, COL_DEFAULT, 0)
+        let _ = a.scr.put(x0 + w - 1, y0 + y, 1, r, color, COL_DEFAULT, 0)
+    }
+    for i in 1..std.num.max(w - 1, 1) {
+        let _ = a.scr.put(x0 + i, y0, 1, "─", color, COL_DEFAULT, 0)
+        let _ = a.scr.put(x0 + i, y0 + h - 1, 1, "─", color, COL_DEFAULT, 0)
+    }
+    let _ = a.scr.put(x0 + 2, y0, w - 4, title, color, COL_DEFAULT, AT_BOLD)
+}
+
+/// A line being typed, after label, its end kept in view.
+fn App.draw_input(mut a: App, x: i64, y: i64, w: i64, label: str, text: str, attr: u8) needs { Px } {
+    let used = a.scr.put(x, y, w, label, a.accent, COL_DEFAULT, AT_BOLD)
+    let room = w - 1 - used
+    let from: u64 = 0
+    let left = text_width(text)
+    while left > room && from < text.len() {
+        let d = std.text.decode_char(text, from)
+        left -= text_width(text[from..from + d.len])
+        from += d.len
+    }
+    used += a.scr.put(x + used, y, room, text[from..], COL_DEFAULT, COL_DEFAULT, attr)
+    let _ = a.scr.put(x + used, y, 1, "█", a.accent, COL_DEFAULT, 0)
+}
+
+pub fn clock(s: f64) -> str {
+    let t = if s > 0.0 { s.to_i64() } else { 0 }
+    if t >= 3600 { "${t / 3600}:${two(t / 60 % 60)}:${two(t % 60)}" } else { "${t / 60}:${two(t % 60)}" }
+}
+fn two(n: i64) -> str { if n >= 0 && n < 10 { "0$n" } else { "$n" } }
+
+// ---- the browse views ----
+
+/// The cover, by ueberzugpp when it runs, else as cells.
+fn App.draw_art(mut a: App, i: u64, x: i64, y: i64) needs { Px, Av, std.sys.Fs } {
+    if a.ueb.on() {
+        let w = a.covers.arts[i].w
+        let h = a.covers.arts[i].h
+        let (pw, ph) = a.ueb.box(w, h)
+        let path = a.covers.arts[i].path.clone()
+        let file = a.covers.file(path, pw, ph)
+        if file.len() > 0 {
+            a.img = .Some((file, Place { x, y, w, h }))
+            return
+        }
+    }
+    a.covers.draw_cells(i, mut a.scr, x, y)
+}
+
+/// "1.02  title", the disc only when the album has several.
+fn track_label(t: Track, multidisc: bool) -> str {
+    let n = t.track.to_i64()
+    if n == 0 { return "    ${t.title}" }
+    if multidisc { return if t.disc != 0 { "${t.disc}.${two(n)}  ${t.title}" } else { "  ${two(n)}  ${t.title}" } }
+    "${if n >= 0 && n < 10 { " " } else { "" }}$n  ${t.title}"
+}
+
+fn App.draw_tracks(mut a: App, al: u64, l: u64, x: i64, y: i64, w: i64, h: i64, focused: bool) needs { Px } {
+    let n = a.lib.albums[al].ntracks
+    let first = a.lib.albums[al].first
+    a.lists[l].h = h
+    a.clamp(l, n)
+    // disc 0 is no disc tag, not a disc: "0.01" reads as a number
+    let d0: i32 = 0
+    let multidisc = false
+    for t in first..first + n {
+        let d = a.lib.tracks[t].disc
+        if d != 0 && d0 == 0 { d0 = d } else if d != 0 && d != d0 { multidisc = true }
+    }
+    let pt = a.playing_track()
+    for i in 0..h {
+        let row = a.lists[l].top + i
+        if row >= n.to_i64() { break }
+        let t = first + row.to_u64()
+        let left = track_label(a.lib.tracks[t], multidisc)
+        let right = clock(a.lib.tracks[t].duration)
+        a.draw_row(x, y + i, w, left, right, Row { sel: row == a.lists[l].sel, focused, playing: pt == Option.Some(t) })
+    }
+}
+
+fn App.draw_album_pane(mut a: App, album: Option<u64>, l: u64, x: i64, y: i64, w: i64, h: i64, focused: bool) needs { Px, Av, std.sys.Fs } {
+    a.pane_cols = 0
+    a.pane_rows = 0
+    let .Some(al) = album else {
+        a.dim(x + 1, y, w - 2, "nothing here")
+        return
+    }
+    let ix = x + 1
+    let iy = y
+    let iw = w - 2
+    let used: i64 = 4
+    // narrower: the names need the room
+    if w >= 24 && h >= 12 && a.scr.w >= 70 {
+        let rows = h * 2 / 5
+        if rows * 2 > w / 2 { rows = w / 4 }
+        let cols = rows * 2
+        a.pane_cols = cols
+        a.pane_rows = rows
+        let art: Option<u64> = .None
+        // while it waits, its square stays empty: nothing moves when it comes
+        let aw = cols
+        let ah = rows
+        if a.cover_wait == 0 {
+            let path = a.lib.tracks[a.lib.albums[al].first].path.clone()
+            art = a.covers.get(path, cols, rows)
+            if art is .Some(i) {
+                aw = a.covers.arts[i].w
+                ah = a.covers.arts[i].h
+                a.draw_art(i, x + 1, y)
+            }
+        }
+        if art is .Some(_) || a.cover_wait > 0 {
+            if w - aw - 4 >= 16 {
+                ix = x + aw + 3
+                iw = w - aw - 4
+                used = ah
+            } else {
+                iy = y + ah + 1
+                used = ah + 4
+            }
+        }
+    }
+    let name = a.lib.names[a.lib.albums[al].name].clone()
+    let by = shown(a.lib.names[a.lib.albums[al].artist])
+    let year = a.lib.albums[al].year
+    let info = "${if year != 0 { "$year · " } else { "" }}${plural(a.lib.albums[al].ntracks, "track")} · ${clock(a.lib.albums[al].duration)}"
+    let _ = a.text(ix, iy, iw, name, a.accent, AT_BOLD)
+    let _ = a.text(ix, iy + 1, iw, by, COL_DEFAULT, 0)
+    a.dim(ix, iy + 2, iw, info)
+    used = std.num.max(used, 3) + 1
+    if h > used { a.draw_tracks(al, l, x, y + used, w, h - used, focused) }
+}
+
+fn year_text(y: i32) -> str { if y != 0 { "$y" } else { "" } }
+
+fn App.draw_artists(mut a: App, y: i64, h: i64) needs { Px, Av, std.sys.Fs } {
+    let w = a.scr.w
+    // narrow: no cover, names get its room
+    let pc: i64 = if w < 70 { 30 } else { 24 }
+    let w1 = w * pc / 100
+    let w2 = w * (pc + 2) / 100
+    let x2 = w1 + 1
+    let x3 = x2 + w2 + 1
+    let n = a.lib.artists.len()
+    if n == 0 {
+        a.dim(1, y, w - 2, "library is empty, press u to update")
+        return
+    }
+    let palb: Option<u64> = if a.playing_track() is .Some(t) { .Some(a.lib.tracks[t].alb) } else { .None }
+    let pgroup: Option<u64> = if a.playing_track() is .Some(t) { .Some(a.lib.tracks[t].group) } else { .None }
+    a.lists[L_ARTIST].h = h
+    a.clamp(L_ARTIST, n)
+    for i in 0..h {
+        let row = a.lists[L_ARTIST].top + i
+        if row >= n.to_i64() { break }
+        let ar = a.artist_order[row.to_u64()]
+        let who = a.lib.artists[ar].name
+        let left = shown(a.lib.names[who])
+        let right = "${a.lib.artists[ar].ntracks}"
+        a.draw_row(0, y + i, w1, left, right, Row { sel: row == a.lists[L_ARTIST].sel, focused: a.focus[V_ARTISTS] == 0, playing: pgroup == Option.Some(who) })
+    }
+    if a.cur_artist() is .Some(ar) {
+        let m = a.lib.artists[ar].albums.len()
+        a.lists[L_ARTALB].h = h
+        a.clamp(L_ARTALB, m)
+        for i in 0..h {
+            let row = a.lists[L_ARTALB].top + i
+            if row >= m.to_i64() { break }
+            let al = a.lib.artists[ar].albums[row.to_u64()]
+            let left = a.lib.names[a.lib.albums[al].name].clone()
+            let right = year_text(a.lib.albums[al].year)
+            a.draw_row(x2, y + i, w2, left, right, Row { sel: row == a.lists[L_ARTALB].sel, focused: a.focus[V_ARTISTS] == 1, playing: palb == Option.Some(al) })
+        }
+    }
+    let al = a.artist_album()
+    a.draw_album_pane(al, L_ARTTRK, x3, y, w - w1 - w2 - 2, h, a.focus[V_ARTISTS] == 2)
+}
+
+fn App.draw_albums(mut a: App, y: i64, h: i64) needs { Px, Av, std.sys.Fs } {
+    let w = a.scr.w
+    let w1 = w * 45 / 100
+    let n = a.lib.albums.len()
+    if n == 0 {
+        a.dim(1, y, w - 2, "library is empty, press u to update")
+        return
+    }
+    let palb: Option<u64> = if a.playing_track() is .Some(t) { .Some(a.lib.tracks[t].alb) } else { .None }
+    a.lists[L_ALBUM].h = h
+    a.clamp(L_ALBUM, n)
+    for i in 0..h {
+        let row = a.lists[L_ALBUM].top + i
+        if row >= n.to_i64() { break }
+        let al = a.album_order[row.to_u64()]
+        let name = a.lib.names[a.lib.albums[al].name].clone()
+        let right = year_text(a.lib.albums[al].year)
+        let r = Row { sel: row == a.lists[L_ALBUM].sel, focused: a.focus[V_ALBUMS] == 0, playing: palb == Option.Some(al) }
+        a.draw_row(0, y + i, w1, name, right, r)
+        let nw = text_width(name)
+        if nw + 6 < w1 - 8 {
+            let (fg, bg, attr) = a.row_style(r)
+            let by = shown(a.lib.names[a.lib.albums[al].artist])
+            let _ = a.scr.putf(nw + 3, y + i, w1 - nw - 3 - if right.len() > 0 { 6 } else { 0 }, by, fg, bg, attr | AT_DIM)
+        }
+    }
+    let al = a.albums_album()
+    a.draw_album_pane(al, L_ALBTRK, w1 + 1, y, w - w1 - 1, h, a.focus[V_ALBUMS] == 1)
+}
+
+// ---- lyrics ----
+
+/// Why the playing track shows no lyrics, when they are on; or how far they are moved.
+fn App.lyrics_note(a: App, id: i64) -> str {
+    if !a.lyrics_on || a.ly.id != id { return "" }
+    match a.ly.state {
+        .Idle => "",
+        .Synced => if std.f64.abs(a.nudge_of(id)) < 0.05 { "" } else { "  ·  ${nudge_text(a.nudge_of(id))}" },
+        .Fetching => "  ·  lyrics: looking up",
+        .Searching => "  ·  lyrics: searching",
+        .NotFound => "  ·  no lyrics found",
+        .Unsynced => "  ·  lyrics have no timing",
+        .Instrumental => "  ·  instrumental",
+        .NoTags => "  ·  no artist tag: not looked up",
+        .NoCurl => "  ·  lyrics need curl",
+        .Failed => "  ·  lrclib.net not reached",
+    }
+}
+
+/// Bytes of s holding the first f (0-1) of its characters.
+fn lit_part(s: [u8], f: f64) -> u64 {
+    let want = std.f64.round(nchars(s).to_f64() * std.f64.clamp(f, 0.0, 1.0)).to_u64()
+    let c: u64 = 0
+    for i in 0..s.len() {
+        if is_cont(s[i]) { continue }
+        if c == want { return i }
+        c += 1
+    }
+    s.len()
+}
+/// How far t is into something starting at t0, sung in span s but over by `until` at the latest.
+fn sung(t: f64, t0: f64, span: f64, until: f64) -> f64 {
+    let s = std.f64.min(span, until - t0)
+    if s > 0.0 { (t - t0) / s } else { 1.0 }
+}
+
+/// How much of line i, the one being sung, is lit at pos: each timed word, or else the whole line, fills
+/// from its start at the song's pace, and is full by the next one's start at the latest.
+pub fn Song.lit_bytes(s: Song, i: u64, next: f64, pos: f64) -> u64 {
+    let l = s.lines[i]
+    let text: [u8] = s.texts[l.text]
+    let t = pos + LY_LEAD
+    if l.nw == 0 { return lit_part(text, sung(t, l.ms.to_f64() / 1000.0, nchars(text).to_f64() * s.pace, next)) }
+    let b: u64 = 0
+    for j in 0..l.nw {
+        let w = s.words[l.w0 + j]
+        let at = w.ms.to_f64() / 1000.0
+        if t < at { continue }
+        let end = if j + 1 < l.nw { s.words[l.w0 + j + 1].ms.to_f64() / 1000.0 } else { next }
+        let word = text[w.off..w.off + w.len]
+        // the furthest word: times out of order light nothing twice
+        b = std.num.max(b, w.off + lit_part(word, sung(t, at, nchars(word).to_f64() * s.pace, end)))
+    }
+    b
+}
+
+/// Lyrics where the visualizer goes: the line being sung a third of the way down, lit from the left word
+/// by word (or at the song's pace, for line timing), sung lines dim. Between lines they glide up through
+/// a blank row.
+fn App.draw_lyrics(mut a: App, x: i64, y: i64, w: i64, h: i64, pos: f64) needs { Px } {
+    let n = a.ly.song.lines.len().to_i64()
+    let rpl: i64 = if h >= 7 { 2 } else { 1 }
+    let cur: i64 = -1
+    while cur + 1 < n && a.ly.song.lines[(cur + 1).to_u64()].ms.to_f64() <= pos * 1000.0 { cur += 1 }
+    let t0 = if cur >= 0 { a.ly.song.lines[cur.to_u64()].ms.to_f64() / 1000.0 } else { 0.0 }
+    let next = if cur + 1 < n { a.ly.song.lines[(cur + 1).to_u64()].ms.to_f64() / 1000.0 } else { 1e9 }
+    let g0 = std.f64.max(next - LY_GLIDE, t0)
+    let glide = if pos > g0 && next > g0 { std.f64.min((pos - g0) / (next - g0), 1.0) } else { 0.0 }
+    let shift = std.f64.round((cur.to_f64() + glide) * rpl.to_f64()).to_i64() - h / 3
+    for r in 0..h {
+        let v = r + shift
+        if v < 0 || v % rpl != 0 || v / rpl >= n { continue }
+        let k = v / rpl
+        let s = a.ly.song.texts[a.ly.song.lines[k.to_u64()].text].clone()
+        if s.len() == 0 {
+            let _ = a.scr.put(x, y + r, w, if k == cur { "♪" } else { "·" }, COL_DEFAULT, COL_DEFAULT, AT_DIM)
+        } else if k != cur {
+            let _ = a.text(x, y + r, w, s, COL_DEFAULT, if k < cur { AT_DIM } else { 0 })
+        } else {
+            let b = a.ly.song.lit_bytes(k.to_u64(), next, pos)
+            let _ = a.text(x, y + r, w, s, COL_DEFAULT, AT_BOLD)
+            let _ = a.scr.put(x, y + r, if text_width(s) > w { w - 1 } else { w }, s[..b], a.play_accent, COL_DEFAULT, AT_BOLD)
+        }
+    }
+}
+
+// ---- the playing view ----
+
+fn App.draw_playing(mut a: App, y: i64, h: i64) needs { Px, Av, std.sys.Clock, std.sys.Fs } {
+    let w = a.scr.w
+    let .Some(t) = a.playing_track() else {
+        a.dim(1, y, w - 2, "nothing playing: choose in 1 artists or 2 albums and press enter")
+        return
+    }
+    let rows = h
+    let cols = rows * 2
+    if cols > w * 55 / 100 {
+        cols = w * 55 / 100
+        rows = cols / 2
+    }
+    let ix: i64 = 2
+    if rows >= 4 {
+        let path = a.lib.tracks[t].path.clone()
+        if a.covers.get(path, cols, rows) is .Some(i) {
+            a.draw_art(i, 1, y)
+            ix = a.covers.arts[i].w + 4
+        }
+    }
+    let iw = w - ix - 1
+    let id = a.lib.tracks[t].id
+    let title = a.lib.tracks[t].title.clone()
+    let _ = a.text(ix, y, iw, title, a.play_accent, AT_BOLD)
+    let by = a.by(t)
+    let _ = a.text(ix, y + 1, iw, by, COL_DEFAULT, 0)
+    let year = a.lib.tracks[t].year
+    let album = "${a.galbum(t)}${if year != 0 { " ($year)" } else { "" }}"
+    let _ = a.text(ix, y + 2, iw, album, COL_DEFAULT, AT_DIM | AT_ITALIC)
+    let qy = y + 4
+    let vh = if h >= 16 { std.num.min(h * 2 / 5, 18) } else { 0 }
+    if vh >= 3 && iw >= 20 {
+        a.lyrics_room = true
+        let st = a.pl.status()
+        if a.lyrics_on && a.ly.id == id && a.ly.state == LyState.Synced && st.state != PlayState.Stopped {
+            let pos = st.pos + a.nudge_of(id)
+            a.draw_lyrics(ix, qy, iw, vh, pos)
+        } else {
+            let s = a.pl.samples(VN)
+            a.vis.draw(mut a.scr, s, now_s(), ix - 1, qy, iw + 1, vh, a.play_accent)
+            a.vis_shown = true
+        }
+        qy += vh + 1
+    }
+    let head = "queue  ${(a.qpos ?? 0) + 1}/${a.queue.len()}${a.lyrics_note(id)}"
+    a.dim(ix, qy, iw, head)
+    qy += 1
+    let n = a.queue.len()
+    a.lists[L_QUEUE].h = y + h - qy
+    a.clamp(L_QUEUE, n)
+    for i in 0..std.num.max(y + h - qy, 0) {
+        let row = a.lists[L_QUEUE].top + i
+        if row >= n.to_i64() { break }
+        let q = a.queue[row.to_u64()]
+        let left = "${a.lib.tracks[q].title} · ${a.by(q)}"
+        let right = clock(a.lib.tracks[q].duration)
+        a.draw_row(ix - 1, qy + i, iw + 1, left, right, Row { sel: row == a.lists[L_QUEUE].sel, focused: true, playing: a.qpos == Option.Some(row.to_u64()) })
+    }
+}
+
+// ---- header and footer ----
+
+/// Progress or a message, which must not go unseen; empty when there is none.
+fn App.news(a: App) -> str needs { std.sys.Clock } {
+    if a.scan is .Some(s) {
+        if !s.done() {
+            let (done, total) = s.progress()
+            return if total > 0 { "updating $done/$total" } else { "updating, reading folders" }
+        }
+    }
+    if a.loud is .Some(l) {
+        let (done, total) = l.progress()
+        if !l.done() && total > 0 { return "measuring loudness $done/$total" }
+    }
+    if now_s() - a.msg_at < 5.0 { a.msg.clone() } else { "" }
+}
+
+fn App.draw_header(mut a: App) needs { Px, std.sys.Clock } {
+    let w = a.scr.w
+    let x: i64 = 1
+    for i in 0u64..3 {
+        let tab: str = match i {
+            0 => "1 Artists",
+            1 => "2 Albums",
+            _ => "3 Playing",
+        }
+        let on = i == a.view
+        let (fg, bg, attr) = if !on { (COL_DEFAULT, COL_DEFAULT, AT_DIM) } else if is_rgb(a.accent) { (contrast(a.accent), a.accent, AT_BOLD) } else {
+            (COL_DEFAULT, COL_DEFAULT, AT_BOLD | AT_REV)
+        }
+        let tw = text_width(tab)
+        a.scr.fill(x, 0, tw + 2, fg, bg, attr)
+        let _ = a.scr.put(x + 1, 0, w - x - 1, tab, fg, bg, attr)
+        x += tw + 3
+    }
+    let status = a.news()
+    let said = status.len() > 0
+    if !said {
+        let sorted = true
+        let lab = if a.view == V_ALBUMS { "sort: ${SORTS[a.sort_mode]}" } else if a.view == V_ARTISTS && a.artist_sort != 0 { "sort: ${ASORTS[a.artist_sort]}" } else {
+            sorted = false
+            "${a.lib.artists.len()} artists  ${a.lib.albums.len()} albums  ${a.lib.tracks.len()} tracks"
+        }
+        // the longest that fits: both, then the sort (what the list is), then the way to the keys
+        status = "$lab  ? help"
+        if sorted && x + text_width(status) + 2 > w { status = lab }
+        if x + text_width(status) + 2 > w { status = "? help" }
+    }
+    let sw = text_width(status)
+    if x + sw + 2 <= w {
+        let _ = a.scr.put(w - sw - 1, 0, sw, status, COL_DEFAULT, COL_DEFAULT, AT_DIM)
+    } else if said {
+        // the row under the tabs is always blank
+        a.dim(if sw < w - 2 { w - sw - 1 } else { 1 }, 1, w - 2, status)
+    }
+}
+
+/// printf's %+.1f
+fn signed(v: f64) -> str { "${if v < 0.0 { "-" } else { "+" }}${std.text.fmt_f64_fixed(std.f64.abs(v), 1)}" }
+
+fn App.draw_footer(mut a: App) needs { Px } {
+    let w = a.scr.w
+    let y1 = a.scr.h - 2
+    let y2 = a.scr.h - 1
+    let st = a.pl.status()
+    let pt = a.playing_track()
+    let stopped = st.state == PlayState.Stopped
+    let playing = st.state == PlayState.Playing
+    let x: i64 = 1
+    x += a.scr.put(x, y1, w - 2, if playing { "playing" } else if stopped { "stopped" } else { "paused " }, if playing { a.play_accent } else { COL_DEFAULT }, COL_DEFAULT, AT_BOLD)
+    x += 2
+    if st.err.len() > 0 {
+        let used = a.text(x, y1, w - x - 1, st.err, RED, 0)
+        if pt is .Some(t) {
+            // which track it was
+            let title = "  ${a.lib.tracks[t].title}"
+            let _ = a.text(x + used, y1, w - x - used - 1, title, COL_DEFAULT, AT_BOLD)
+        }
+    } else if pt is .Some(t) {
+        let title = a.lib.tracks[t].title.clone()
+        let used = a.text(x, y1, w - x - 1, title, COL_DEFAULT, AT_BOLD)
+        let rest = "  ${a.by(t)} · ${a.galbum(t)}"
+        a.dim(x + used, y1, w - x - used - 1, rest)
+    }
+    let total = clock(if stopped { 0.0 } else { st.dur })
+    let vol = if st.volume <= VOL_MUTE { "mute" } else { "${st.volume} dB" }
+    let rg = "  rg ${RGS[a.rg_mode]}${if !stopped && (a.rg_mode != RG_OFF || st.gain != 0.0) { " ${signed(st.gain)}" } else { "" }}"
+    let end = "$rg  vol $vol${if a.loop_mode == 1 { "  loop" } else if a.loop_mode == 2 { "  loop 1" } else { "" }}"
+    // source format, then what the device gets
+    let path = if st.src.len() > 0 { "  ${st.src}${if st.route.len() > 0 { " → " } else { "" }}${st.route}" } else { "" }
+    let tail = "$total$path$end"
+    x = 1
+    x += a.scr.put(x, y2, w - 2, clock(if stopped { 0.0 } else { st.pos }), COL_DEFAULT, COL_DEFAULT, 0)
+    x += 1
+    // narrow window: the progress bar beats the format
+    if w - x - text_width(tail) - 3 < 10 { tail = "$total$end" }
+    let bw = w - x - text_width(tail) - 3
+    if bw > 4 {
+        let fill = if st.dur > 0.0 && !stopped { std.num.min((bw.to_f64() * st.pos / st.dur).to_i64(), bw) } else { 0 }
+        for i in 0..bw {
+            let on = i < fill
+            let _ = a.scr.put(x + i, y2, 1, if on { "━" } else { "─" }, if on { a.play_accent } else { COL_DEFAULT }, COL_DEFAULT, if on { 0 } else { AT_DIM })
+        }
+        x += bw + 1
+    }
+    let _ = a.scr.put(x, y2, w - x, tail, COL_DEFAULT, COL_DEFAULT, 0)
+}
+
+// ---- boxes over the view ----
+
+const KEYS: [(str, str); 23] = [
+    ("j k ↑ ↓", "move"),
+    ("h l ← →", "switch pane"),
+    ("g G", "top / bottom"),
+    ("PgUp PgDn", "page"),
+    ("enter", "play selection"),
+    ("a", "add selection to queue"),
+    ("space", "pause / resume"),
+    ("n p", "next / previous track"),
+    (", .", "seek -10s / +10s"),
+    ("- +", "volume (1 dB steps)"),
+    ("v", "loudness: album/track/off"),
+    ("x", "stop"),
+    ("r", "loop: off / queue / track"),
+    ("L", "lyrics on / off"),
+    ("[ ]", "lyrics earlier / later"),
+    ("D", "delete album / track"),
+    ("1 2 3 tab", "artists / albums / playing"),
+    ("s S", "sort artists / albums"),
+    ("/", "search"),
+    ("m", "pick in dmenu and play"),
+    ("u", "update database"),
+    ("f", "music folders"),
+    ("q", "quit"),
+]
+const KW: i64 = 10 // the keys' column
+const HW: i64 = 36 // a whole line at its longest: "1 2 3 tab" and its words
+
+/// Two columns when one won't fit the height, so every key is on screen down to 16 rows. AT_CASE: D is
+/// not d.
+fn App.draw_help(mut a: App) needs { Px } {
+    let w = a.scr.w
+    let h = a.scr.h
+    let n: i64 = 23
+    let cols: i64 = if n + 4 <= h || w < 2 * HW + 6 { 1 } else { 2 }
+    let rows = (n + cols - 1) / cols
+    let gap: i64 = if rows + 4 <= h { 1 } else { 0 }
+    let bw = cols * HW + (cols - 1) * 2 + 4
+    let bh = rows + 3 + gap
+    let x0 = std.num.max((w - bw) / 2, 0)
+    let y0 = std.num.max((h - bh) / 2, 0)
+    for y in 0..bh { a.scr.fill(x0, y0 + y, bw, COL_DEFAULT, COL_DEFAULT, AT_REV) }
+    let _ = a.scr.put(x0 + 2, y0 + 1, bw - 4, "keys", COL_DEFAULT, COL_DEFAULT, AT_REV | AT_BOLD)
+    for i in 0..n {
+        let x = x0 + 2 + i / rows * (HW + 2)
+        let y = y0 + 2 + gap + i % rows
+        let k = KEYS[i.to_u64()]
+        let _ = a.scr.put(x, y, KW - 1, k.0, COL_DEFAULT, COL_DEFAULT, AT_REV | AT_CASE)
+        let _ = a.scr.put(x + KW, y, HW - KW, k.1, COL_DEFAULT, COL_DEFAULT, AT_REV | AT_CASE)
+    }
+}
+
+fn App.draw_folders(mut a: App) needs { Px, std.sys.Fs } {
+    let w = std.num.min(a.scr.w - 6, 80)
+    let n = a.folders.len()
+    let rows = std.num.min(std.num.max(n.to_i64(), 1), std.num.max(a.scr.h - 12, 1))
+    let h = rows + 7
+    let x0 = std.num.max((a.scr.w - w) / 2, 0)
+    let y0 = std.num.max((a.scr.h - h) / 2, 0)
+    let color = a.accent
+    a.draw_box(x0, y0, w, h, color, " music folders ")
+    let y = y0 + 2
+    a.lists[L_FOLDERS].h = rows
+    a.clamp(L_FOLDERS, n)
+    if n == 0 { a.dim(x0 + 3, y, w - 6, "no folders yet, press a to add one") }
+    let typing = a.input is .Some(_)
+    for i in 0..rows {
+        let row = a.lists[L_FOLDERS].top + i
+        if row >= n.to_i64() { break }
+        let f = a.folders[row.to_u64()].clone()
+        let there = if stat_of(f) is .Some(s) { s.kind is .Dir } else { false }
+        a.draw_row(x0 + 2, y + i, w - 4, f, if there { "" } else { "missing" }, Row { sel: row == a.lists[L_FOLDERS].sel && !typing, focused: true, keep_case: true })
+    }
+    y = y0 + h - 3
+    if a.input.clone() is .Some(text) {
+        a.draw_input(x0 + 3, y, w - 6, "add ", lossy(text), AT_CASE)
+        a.dim(x0 + 3, y + 1, w - 6, "tab complete  enter add  esc cancel")
+    } else if a.rm_ask is .Some(k) {
+        let _ = a.text(x0 + 3, y, w - 6, "${plural(k, "track")} leave the library; the files stay on disk", RED, 0)
+        a.dim(x0 + 3, y + 1, w - 6, "y remove folder  any other key cancel")
+    } else {
+        let err = a.folder_err.clone()
+        if err.len() > 0 { let _ = a.text(x0 + 3, y, w - 6, err, RED, AT_CASE) }
+        a.dim(x0 + 3, y + 1, w - 6, "a add  d remove  u update  esc close")
+    }
+}
+
+fn App.draw_confirm(mut a: App, d: Doomed) needs { Px } {
+    let w = std.num.min(a.scr.w - 6, 64)
+    let x0 = (a.scr.w - w) / 2
+    let y0 = (a.scr.h - 9) / 2
+    a.draw_box(x0, y0, w, 9, RED, " delete ")
+    let _ = a.text(x0 + 3, y0 + 2, w - 6, d.name, COL_DEFAULT, AT_BOLD)
+    a.dim(x0 + 3, y0 + 3, w - 6, d.sub)
+    let _ = a.text(x0 + 3, y0 + 5, w - 6, "${plural(d.tracks.len(), "file")} will be deleted from disk", RED, 0)
+    if d.side > 0 {
+        let more = if d.side > 1 { " and ${plural(d.side - 1, "other file")}" } else { "" }
+        let _ = a.text(x0 + 3, y0 + 6, w - 6, "plus ${d.first}$more", RED, 0)
+    }
+    a.dim(x0 + 3, y0 + 7, w - 6, "y delete  any other key cancel")
+}
+
+fn App.draw_search(mut a: App) needs { Px } {
+    let w = std.num.min(a.scr.w - 6, 100)
+    let h = a.scr.h - 4
+    let x0 = (a.scr.w - w) / 2
+    let y0: i64 = 2
+    let color = a.accent
+    a.draw_box(x0, y0, w, h, color, " search ")
+    a.draw_input(x0 + 3, y0 + 1, w - 6, "find ", lossy(a.query), 0)
+    let n = a.results.len()
+    a.lists[L_RESULTS].h = h - 5
+    a.clamp(L_RESULTS, n)
+    if n == 0 { a.dim(x0 + 3, y0 + 3, w - 6, "nothing found") }
+    for i in 0..std.num.max(h - 5, 0) {
+        let row = a.lists[L_RESULTS].top + i
+        if row >= n.to_i64() { break }
+        let e = a.results[row.to_u64()]
+        let kind: str = match a.lib.entry(e) {
+            .Song(_) => "song",
+            .Album(_) => "album",
+            .Artist(_) => "artist",
+        }
+        let line = a.lib.entry_line(e, false)
+        a.draw_row(x0 + 2, y0 + 3 + i, w - 4, line, kind, Row { sel: row == a.lists[L_RESULTS].sel, focused: true })
+    }
+    a.dim(x0 + 3, y0 + h - 2, w - 6, "$n found  ↑↓ move  enter go to  esc close")
+}
+
+// ---- a frame ----
+
+/// The album the pane would show after d steps of the focused list, if it moves the album.
+fn App.album_near(a: App, d: i64) -> Option<u64> {
+    let (l, n) = a.cur_list()
+    let s = a.lists[l].sel + d
+    if s < 0 || s >= n.to_i64() { return .None }
+    let i = s.to_u64()
+    if l == L_ARTIST { return a.lib.artists[a.artist_order[i]].albums.get_cloned(0) }
+    if l == L_ARTALB { return a.lib.artists[a.cur_artist()?].albums.get_cloned(i) }
+    if l == L_ALBUM { return a.album_order.get_cloned(i) }
+    .None
+}
+
+fn App.cover_path(a: App, al: u64) -> str { a.lib.tracks[a.lib.albums[al].first].path.clone() }
+
+/// While nothing happens: makes the cover one step either way, as draw_album_pane would, so the next step
+/// finds it made and shows it at once. Whether one is left to make.
+pub fn App.cover_warm(mut a: App, run: bool) -> bool needs { Px, Av, std.sys.Fs } {
+    for d in [1i64, -1i64] {
+        let .Some(al) = a.album_near(d) else { continue }
+        let path = a.cover_path(al)
+        if a.covers.ready(mut a.ueb, path, a.pane_cols, a.pane_rows) { continue }
+        if !run { return true }
+        let _ = a.covers.color(path)
+        if a.covers.get(path, a.pane_cols, a.pane_rows) is .Some(i) {
+            let made = false
+            if a.ueb.on() {
+                let (pw, ph) = a.ueb.box(a.covers.arts[i].w, a.covers.arts[i].h)
+                made = a.covers.file(path, pw, ph).len() > 0
+            }
+            if !made { let _ = a.covers.make_cells(i) }
+        }
+        a.covers.release()
+        return true
+    }
+    false
+}
+
+/// The accent the browse views take from the selected album's cover, once the selection rests on it.
+fn App.pick_accent(mut a: App) needs { Px, Av, std.sys.Clock, std.sys.Fs } {
+    let al = if a.view == V_ARTISTS { a.artist_album() } else { a.albums_album() }
+    let now = now_s()
+    if al != a.pane_album {
+        a.pane_album = al
+        a.pane_since = now
+    }
+    a.cover_wait = std.num.max(COVER_REST - ((now - a.pane_since) * 1000.0).to_i64(), 0)
+    let .Some(i) = al else {
+        a.cover_wait = 0
+        a.accent = a.fallback()
+        return
+    }
+    // made already: nothing to wait for
+    let path = a.cover_path(i)
+    if a.cover_wait > 0 && a.pane_cols > 0 && a.covers.ready(mut a.ueb, path, a.pane_cols, a.pane_rows) { a.cover_wait = 0 }
+    // the accent comes from the cover too: it keeps the last one meanwhile
+    if a.cover_wait == 0 { a.accent = a.theme(a.lib.albums[i].first) }
+}
+
+pub fn App.draw(mut a: App) needs { Px, Av, std.sys.Clock, std.sys.Fs } {
+    a.scr.clear()
+    a.img = .None
+    a.vis_shown = false
+    a.lyrics_room = false
+    a.play_accent = if a.playing_track() is .Some(t) { a.theme(t) } else { a.fallback() }
+    if a.view == V_PLAYING {
+        a.accent = a.play_accent
+        a.cover_wait = 0
+    } else {
+        a.pick_accent()
+    }
+    if a.scr.w < 30 || a.scr.h < 10 {
+        let _ = a.scr.put(0, 0, a.scr.w, "window too small", COL_DEFAULT, COL_DEFAULT, 0)
+        return
+    }
+    let h = a.scr.h - 5
+    a.draw_header()
+    match a.view {
+        V_ARTISTS => a.draw_artists(2, h),
+        V_ALBUMS => a.draw_albums(2, h),
+        _ => a.draw_playing(2, h),
+    }
+    a.draw_footer()
+    if a.searching { a.draw_search() }
+    if a.show_help { a.draw_help() }
+    if a.show_folders { a.draw_folders() }
+    if a.del.clone() is .Some(d) { a.draw_confirm(d) }
+    // the image's window would sit on top of them
+    if a.show_help || a.show_folders || a.searching || a.del is .Some(_) { a.img = .None }
+}

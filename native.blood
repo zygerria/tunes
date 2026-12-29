@@ -1,0 +1,228 @@
+/// The C side: libc, ffmpeg, PulseAudio and SQLite as extern services, and small helpers over them.
+/// Pointers from C are plain u64 here, 0 for NULL, and never leave the files that own them.
+namespace tunes
+
+pub shareable extern service Px {
+    fn load_i32(mut out: i32, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load_i64(mut out: i64, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load_u64(mut out: u64, src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn store_i32(dst: u64, @ptr v: [i32], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn store_u64(dst: u64, @ptr v: [u64], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load_bytes(@ptr mut out: [u8], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn store_bytes(dst: u64, @ptr v: [u8], n: std.ffi.CSize) -> u64 = "memcpy"
+    fn load_f32s(@ptr mut out: [f32], src: u64, n: std.ffi.CSize) -> u64 = "memcpy"
+    fn strlen(s: u64) -> std.ffi.CSize = "strlen"
+    fn poll(@ptr mut fds: [PollSlot], n: u64, ms: i32) -> i32 = "poll"
+    fn pipe2(@ptr mut fds: [i32], flags: i32) -> i32 = "pipe2"
+    fn read(fd: i32, mut buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "read"
+    fn write(fd: i32, buf: [u8]) -> std.ffi.CSsize fails { std.os.Errno } = "write"
+    fn close(fd: i32) -> i32 = "close"
+    fn open(@ptr path: [u8], flags: i32, mode: u32) -> i32 = "open"
+    fn fcntl(fd: i32, cmd: i32, arg: i32) -> i32 = "fcntl"
+    fn eventfd(n: u32, flags: i32) -> i32 = "eventfd"
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64 = "lseek"
+    fn strdup(@ptr s: [u8]) -> u64 = "strdup"
+    fn free(p: u64) = "free"
+    fn fa_init(@ptr mut fa: [u64]) -> i32 = "posix_spawn_file_actions_init"
+    fn fa_destroy(@ptr mut fa: [u64]) -> i32 = "posix_spawn_file_actions_destroy"
+    fn fa_dup2(@ptr mut fa: [u64], from: i32, to: i32) -> i32 = "posix_spawn_file_actions_adddup2"
+    fn fa_open(@ptr mut fa: [u64], fd: i32, @ptr path: [u8], flags: i32, mode: u32) -> i32 = "posix_spawn_file_actions_addopen"
+    fn at_init(@ptr mut at: [u64]) -> i32 = "posix_spawnattr_init"
+    fn at_destroy(@ptr mut at: [u64]) -> i32 = "posix_spawnattr_destroy"
+    fn at_flags(@ptr mut at: [u64], flags: i16) -> i32 = "posix_spawnattr_setflags"
+    fn at_pgroup(@ptr mut at: [u64], pg: i32) -> i32 = "posix_spawnattr_setpgroup"
+    fn at_sigmask(@ptr mut at: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigmask"
+    fn at_sigdefault(@ptr mut at: [u64], @ptr set: [u64]) -> i32 = "posix_spawnattr_setsigdefault"
+    fn spawnp(mut pid: i32, file: u64, @ptr fa: [u64], @ptr at: [u64], @ptr argv: [u64], @ptr env: [u64]) -> i32 = "posix_spawnp"
+    fn execvp(file: u64, @ptr argv: [u64]) -> i32 = "execvp"
+    fn waitpid(pid: i32, mut st: i32, flags: i32) -> i32 = "waitpid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    fn sysconf(what: i32) -> i64 = "sysconf"
+    fn getpid() -> i32 = "getpid"
+    fn getuid() -> u32 = "getuid"
+    fn isatty(fd: i32) -> i32 = "isatty"
+    fn tcgetattr(fd: i32, @ptr mut t: [u32]) -> i32 = "tcgetattr"
+    fn tcsetattr(fd: i32, how: i32, @ptr t: [u32]) -> i32 = "tcsetattr"
+    fn winsize(fd: i32, req: u64, @ptr mut ws: [u16]) -> i32 = "ioctl"
+    fn sigprocmask(how: i32, @ptr set: [u64], old: u64) -> i32 = "sigprocmask"
+    fn signalfd(fd: i32, @ptr set: [u64], flags: i32) -> i32 = "signalfd"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+    fn mkfifo(@ptr path: [u8], mode: u32) -> i32 = "mkfifo"
+    fn flock(fd: i32, op: i32) -> i32 = "flock"
+    fn inotify_init(flags: i32) -> i32 = "inotify_init1"
+    fn inotify_add(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn memfd(@ptr name: [u8], flags: u32) -> i32 = "memfd_create"
+    fn mkdtemp(@ptr mut tmpl: [u8]) -> u64 = "mkdtemp"
+    fn rmdir(@ptr path: [u8]) -> i32 = "rmdir"
+    fn unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn realpath(@ptr path: [u8], to: u64) -> u64 = "realpath"
+    fn fstat(fd: i32, @ptr mut st: [u64]) -> i32 = "fstat"
+    fn strerror(code: i32) -> u64 = "strerror"
+    fn mb_cur_max() -> u64 = "__ctype_get_mb_cur_max"
+    fn wcwidth(c: u32) -> i32 = "wcwidth"
+    fn towlower(c: u32) -> u32 = "towlower"
+    fn setlocale(cat: i32, @ptr loc: [u8]) -> u64 = "setlocale"
+    fn setpriority(which: i32, who: u32, prio: i32) -> i32 = "setpriority"
+    fn gettid() -> i32 = "gettid"
+    fn madvise(at: u64, len: std.ffi.CSize, advice: i32) -> i32 = "madvise"
+    fn malloc_trim(pad: std.ffi.CSize) -> i32 = "malloc_trim"
+    fn mallopt(what: i32, v: i32) -> i32 = "mallopt"
+}
+
+pub shareable extern service Av {
+    fn log_level(n: i32) = "av_log_set_level"
+    fn format_version() -> u32 = "avformat_version"
+    fn codec_version() -> u32 = "avcodec_version"
+    fn find_input_format(@ptr name: [u8]) -> u64 = "av_find_input_format"
+    fn open_input(mut fc: u64, @ptr path: [u8], fmt: u64, opts: u64) -> i32 = "avformat_open_input"
+    fn close_input(mut fc: u64) = "avformat_close_input"
+    fn find_stream_info(fc: u64, opts: u64) -> i32 = "avformat_find_stream_info"
+    fn best_stream(fc: u64, kind: i32, want: i32, related: i32, dec: u64, flags: i32) -> i32 = "av_find_best_stream"
+    fn read_frame(fc: u64, pkt: u64) -> i32 = "av_read_frame"
+    fn seek_frame(fc: u64, stream: i32, ts: i64, flags: i32) -> i32 = "av_seek_frame"
+    fn dict_get(d: u64, @ptr key: [u8], prev: u64, flags: i32) -> u64 = "av_dict_get"
+    fn find_decoder(id: i32) -> u64 = "avcodec_find_decoder"
+    fn find_encoder(id: i32) -> u64 = "avcodec_find_encoder"
+    fn codec_name(id: i32) -> u64 = "avcodec_get_name"
+    fn bits_per_sample(id: i32) -> i32 = "av_get_bits_per_sample"
+    fn alloc_context(codec: u64) -> u64 = "avcodec_alloc_context3"
+    fn free_context(mut cc: u64) = "avcodec_free_context"
+    fn params_to_context(cc: u64, par: u64) -> i32 = "avcodec_parameters_to_context"
+    fn open_codec(cc: u64, codec: u64, opts: u64) -> i32 = "avcodec_open2"
+    fn send_packet(cc: u64, pkt: u64) -> i32 = "avcodec_send_packet"
+    fn receive_frame(cc: u64, fr: u64) -> i32 = "avcodec_receive_frame"
+    fn send_frame(cc: u64, fr: u64) -> i32 = "avcodec_send_frame"
+    fn receive_packet(cc: u64, pkt: u64) -> i32 = "avcodec_receive_packet"
+    fn flush(cc: u64) = "avcodec_flush_buffers"
+    fn packet_alloc() -> u64 = "av_packet_alloc"
+    fn packet_free(mut p: u64) = "av_packet_free"
+    fn packet_unref(p: u64) = "av_packet_unref"
+    fn frame_alloc() -> u64 = "av_frame_alloc"
+    fn frame_free(mut f: u64) = "av_frame_free"
+    fn frame_unref(f: u64) = "av_frame_unref"
+    fn frame_get_buffer(f: u64, align: i32) -> i32 = "av_frame_get_buffer"
+    fn layout_default(@ptr mut l: [u64], ch: i32) = "av_channel_layout_default"
+    fn layout_copy(@ptr mut to: [u64], from: u64) -> i32 = "av_channel_layout_copy"
+    fn layout_compare(@ptr a: [u64], @ptr b: [u64]) -> i32 = "av_channel_layout_compare"
+    fn layout_uninit(@ptr mut l: [u64]) = "av_channel_layout_uninit"
+    fn swr_setup(mut swr: u64, @ptr out: [u64], ofmt: i32, orate: i32, @ptr inl: [u64], ifmt: i32, irate: i32, off: i32, ctx: u64) -> i32 = "swr_alloc_set_opts2"
+    fn swr_init(swr: u64) -> i32 = "swr_init"
+    fn swr_free(mut swr: u64) = "swr_free"
+    fn swr_out_samples(swr: u64, n: i32) -> i32 = "swr_get_out_samples"
+    fn swr_convert(swr: u64, @ptr out: [u64], cap: i32, src: u64, n: i32) -> i32 = "swr_convert"
+    fn samples_alloc(mut buf: u64, linesize: u64, ch: i32, n: i32, fmt: i32, align: i32) -> i32 = "av_samples_alloc"
+    fn freep(mut p: u64) = "av_freep"
+    fn sws_context(sw: i32, sh: i32, sf: i32, dw: i32, dh: i32, df: i32, flags: i32, a: u64, b: u64, c: u64) -> u64 = "sws_getContext"
+    fn sws_free(s: u64) = "sws_freeContext"
+    fn sws_scale(s: u64, src: u64, stride: u64, y: i32, h: i32, dst: u64, dstride: u64) -> i32 = "sws_scale"
+    fn sws_details(s: u64, mut inv: u64, mut sr: i32, mut tab: u64, mut dr: i32, mut br: i32, mut con: i32, mut sat: i32) -> i32 = "sws_getColorspaceDetails"
+    fn sws_set_details(s: u64, inv: u64, sr: i32, tab: u64, dr: i32, br: i32, con: i32, sat: i32) -> i32 = "sws_setColorspaceDetails"
+}
+
+/// pa_sample_spec and pa_buffer_attr, as PulseAudio lays them out.
+@repr(C) @derive(Copy)
+pub struct PaSpec { format: i32, rate: u32, channels: u8 }
+@repr(C) @derive(Copy)
+pub struct PaAttr { maxlength: u32, tlength: u32, prebuf: u32, minreq: u32, fragsize: u32 }
+
+pub shareable extern service Pulse {
+    fn open(server: u64, @ptr name: [u8], dir: i32, dev: u64, @ptr stream: [u8], ss: PaSpec, map: u64, ba: PaAttr, mut err: i32) -> u64 = "pa_simple_new"
+    fn close(s: u64) = "pa_simple_free"
+    fn play(s: u64, @ptr data: [f32], bytes: std.ffi.CSize, mut err: i32) -> i32 = "pa_simple_write"
+    fn drain(s: u64, mut err: i32) -> i32 = "pa_simple_drain"
+    fn flush(s: u64, mut err: i32) -> i32 = "pa_simple_flush"
+    fn latency(s: u64, mut err: i32) -> u64 = "pa_simple_get_latency"
+    fn strerror(err: i32) -> u64 = "pa_strerror"
+}
+
+pub shareable extern service Sql {
+    fn open(@ptr path: [u8], mut db: u64) -> i32 = "sqlite3_open"
+    fn close(db: u64) -> i32 = "sqlite3_close"
+    fn busy_timeout(db: u64, ms: i32) -> i32 = "sqlite3_busy_timeout"
+    fn exec(db: u64, @ptr sql: [u8], cb: u64, ctx: u64, err: u64) -> i32 = "sqlite3_exec"
+    fn prepare(db: u64, @ptr sql: [u8], n: i32, mut st: u64, tail: u64) -> i32 = "sqlite3_prepare_v2"
+    fn step(st: u64) -> i32 = "sqlite3_step"
+    fn reset(st: u64) -> i32 = "sqlite3_reset"
+    fn finalize(st: u64) -> i32 = "sqlite3_finalize"
+    fn changes(db: u64) -> i32 = "sqlite3_changes"
+    fn bind_text(st: u64, i: i32, @ptr s: [u8], n: i32, dtor: i64) -> i32 = "sqlite3_bind_text"
+    fn bind_i64(st: u64, i: i32, v: i64) -> i32 = "sqlite3_bind_int64"
+    fn bind_f64(st: u64, i: i32, v: f64) -> i32 = "sqlite3_bind_double"
+    fn bind_null(st: u64, i: i32) -> i32 = "sqlite3_bind_null"
+    fn column_text(st: u64, i: i32) -> u64 = "sqlite3_column_text"
+    fn column_bytes(st: u64, i: i32) -> i32 = "sqlite3_column_bytes"
+    fn column_i64(st: u64, i: i32) -> i64 = "sqlite3_column_int64"
+    fn column_f64(st: u64, i: i32) -> f64 = "sqlite3_column_double"
+    fn column_type(st: u64, i: i32) -> i32 = "sqlite3_column_type"
+}
+
+/// struct pollfd
+@repr(C) @derive(Copy)
+pub struct PollSlot { fd: i32, events: i16, revents: i16 }
+pub const POLLIN: i16 = 1
+
+pub fn size(n: u64) -> std.ffi.CSize { std.ffi.CSize.from_u64(n) }
+
+/// A field of a C struct at `at`.
+pub fn get_i32(at: u64) -> i32 needs { Px } { let v: i32 = 0; let _ = Px.load_i32(mut v, at, size(4)); v }
+pub fn get_i64(at: u64) -> i64 needs { Px } { let v: i64 = 0; let _ = Px.load_i64(mut v, at, size(8)); v }
+pub fn get_ptr(at: u64) -> u64 needs { Px } { let v: u64 = 0; let _ = Px.load_u64(mut v, at, size(8)); v }
+pub fn set_i32(at: u64, v: i32) needs { Px } { let _ = Px.store_i32(at, [v], size(4)) }
+pub fn set_ptr(at: u64, v: u64) needs { Px } { let _ = Px.store_u64(at, [v], size(8)) }
+
+/// n bytes of C memory, copied.
+pub fn bytes_at(at: u64, n: u64) -> Vec<u8> needs { Px } {
+    let v = Vec.filled<u8>(n, 0)
+    if n > 0 { let _ = Px.load_bytes(mut v, at, size(n)) }
+    v
+}
+
+/// A NUL-terminated C string, copied; broken UTF-8 becomes U+FFFD. Empty for NULL.
+pub fn text_at(at: u64) -> str needs { Px } {
+    if at == 0 { return "" }
+    let b = bytes_at(at, Px.strlen(at).to_u64())
+    std.text.from_utf8_lossy(b)
+}
+
+/// s NUL-terminated for C; a NUL inside s cuts it there.
+pub fn cs(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let v = Vec.with_capacity<u8>(b.len() + 1)
+    v.push_bytes(b[0..b.find_byte(0, b.len(), 0)])
+    v.push(0)
+    v
+}
+
+/// What one thread rings to wake another that waits for it.
+@derive(Copy)
+pub struct Bell { fd: i32 }
+
+pub fn Bell.new() -> Bell needs { Px } { Bell { fd: Px.eventfd(0, 0x80800) } }
+pub fn Bell.ring(b: Bell) needs { Px } {
+    let _ = write_fd(b.fd, [1, 0, 0, 0, 0, 0, 0, 0])
+}
+/// Until it is rung, or ms have gone by; ms < 0 waits for good.
+pub fn Bell.wait(b: Bell, ms: i32) needs { Px } {
+    let fds = [PollSlot { fd: b.fd, events: POLLIN, revents: 0 }]
+    if Px.poll(mut fds, 1, ms) > 0 { let _ = read_fd(b.fd, 8) }
+}
+
+/// Up to n bytes read from fd; .None when there is nothing yet or it failed, empty at the end.
+pub fn read_fd(fd: i32, n: u64) -> Option<Vec<u8>> needs { Px } {
+    let b = Vec.filled<u8>(n, 0)
+    let got = try { Px.read(fd, mut b)?.to_i64() } catch { _ => -1 }
+    if got < 0 { return .None }
+    b.truncate(got.to_u64())
+    .Some(move b)
+}
+/// How many bytes went out, -1 when none could.
+pub fn write_fd(fd: i32, b: [u8]) -> i64 needs { Px } {
+    try { Px.write(fd, b)?.to_i64() } catch { _ => -1 }
+}
+
+/// Threads for work that can spread over the cores.
+pub fn workers() -> u64 needs { Px } { std.num.clamp(Px.sysconf(84), 1, 8).to_u64() }
+
+/// Seconds on the monotonic clock.
+pub fn now_s() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1e9 }
+pub fn wall_s() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1000000000 }
