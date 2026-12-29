@@ -3,7 +3,6 @@
 BLOOD ?= $(firstword $(shell command -v blood) $(HOME)/.blood/bin/blood)
 BLOOD_CC ?= $(firstword $(wildcard /usr/lib/llvm/22/bin/clang) clang)
 export BLOOD_CC
-export BLOOD_TOOLCHAIN_AUTO = 0
 
 CC ?= cc
 PKGS = libavformat libavcodec libavutil libswresample libswscale
